@@ -88,7 +88,7 @@
 	<key>SUFeedURL</key>
 	<string>https://raw.githubusercontent.com/sopittedllc/Projector/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>
-	<string>FCjCBoWG0dAo2KZKbc4rGQ9G05ywaxrLkrOCWUMNI3c=</string>
+	<string>ne3fO1roJKIcSJ5xiYdrZFBlpChYD2h67fCaooM0fhI=</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUScheduledCheckInterval</key>
