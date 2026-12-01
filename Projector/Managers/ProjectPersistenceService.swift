@@ -230,6 +230,13 @@ final class ProjectPersistenceService: ObservableObject {
             timelineManager.replaceProjectTimeline(projectDocument.timeline)
             mediaLibrary.load(items: projectDocument.mediaLibrary)
 
+            // Installing the loaded timeline goes through the same change hook as an
+            // edit, which forwards it into the document and marks it dirty - so every
+            // project opened showing unsaved changes. What is installed is exactly
+            // what was read from disk; nothing has changed yet.
+            timelineManager.markClean()
+            projectDocument.markClean()
+
             // Sync to playback engine
             syncTimelineToPlaybackEngine()
 

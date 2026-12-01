@@ -171,4 +171,29 @@ final class ProjectPersistenceServiceTests: XCTestCase {
 
         XCTAssertEqual(reopened.mediaLibrary.first?.codecName, "Avid DNxHR")
     }
+
+    /// Opening a project is not an edit, even with the app's change hooks wired.
+    ///
+    /// The app forwards every timeline-manager change into the document, the same
+    /// way `ContentView.setupTimelineCallbacks` does here. Handing the loaded
+    /// timeline to the manager went through that hook, so every project opened
+    /// showing unsaved changes.
+    func testOpeningWithChangeHooksWiredLeavesProjectClean() throws {
+        try withProject { document, service, target, _ in
+            let manager = TimelineManager()
+            let library = ProjectMediaLibrary()
+            let wired = ProjectPersistenceService(projectDocument: document, mediaLibrary: library,
+                                                  timelineManager: manager, playbackEngine: PlaybackEngine())
+            manager.onTimelineChanged = { document.timeline = manager.timeline }
+            library.onLibraryChanged = { document.mediaLibrary = library.exportItems() }
+            document.markClean()
+            _ = service
+
+            wired.openProject(from: target)
+
+            XCTAssertEqual(document.fileURL, target)
+            XCTAssertFalse(document.hasUnsavedChanges)
+            XCTAssertFalse(manager.hasChanges)
+        }
+    }
 }
