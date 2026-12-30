@@ -109,6 +109,12 @@ final class TimelineViewModel: ObservableObject {
     /// request; `MultiTrackTimelineView` does the measuring.
     @Published private(set) var zoomToFitContentRequest: Int = 0
 
+    /// Bumped whenever something asks the timeline to frame a single reel.
+    ///
+    /// The same kind of request as ``zoomToFitContentRequest``, for a project
+    /// opened without a saved zoom; see ``requestZoomToFitReel()``.
+    @Published private(set) var zoomToFitReelRequest: Int = 0
+
     // MARK: - Constants
 
     /// Minimum zoom level (fit to view)
@@ -223,6 +229,15 @@ final class TimelineViewModel: ObservableObject {
     /// lands somewhere you can see it.
     func requestZoomToFitContent() {
         zoomToFitContentRequest += 1
+    }
+
+    /// Ask the timeline to zoom and scroll so one reel fills the track area.
+    ///
+    /// Used when a project opens with no saved zoom: a reel's worth of
+    /// waveforms is the useful starting view, where the whole timeline is
+    /// mostly empty and the whole content of a long project is too dense.
+    func requestZoomToFitReel() {
+        zoomToFitReelRequest += 1
     }
 
     /// Reset zoom to default level

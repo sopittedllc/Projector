@@ -338,6 +338,14 @@ was inert, and the audio path that was never examined.
 - Depends on: MIDIKit (external package)
 - Depended by: None
 
+**Updated 2026-12-29**:
+- `PlaybackEngine.receiveMTCReading` / `receiveMTCState` / `execute(_:)` hold the wiring that was in the
+  `ContentView+Setup` sinks. Running timecode at a rate the project cannot follow (drop against non-drop) is held,
+  never seeked to, and does not count as external control.
+- Another rate is placed by clock address: `TimelineConfig.timecodeAtTimelineRate(equivalentTo:)`.
+- `chasePairing` lets a reel that had to load start on the transport. MMC Stop leaves the playhead where it stopped.
+- MIDI devices connected after launch appear; a returning selected input reconnects (`midiSetupDidChange`).
+
 ---
 
 ### Transport System
@@ -1661,6 +1669,12 @@ Two-phase async audio extraction from video files for waveform generation and au
 - Depends on: AVFoundation
 - Depended by: WaveformGenerator, AudioLane creation
 
+**Updated 2026-12-29**:
+- Tracks 2+ are remade on open, relink and undo when their temporary file is gone
+  (`TimelineManager.reextractMissingTracks`). A truncated extraction is an error and is deleted.
+- Only `multitrack-*.caf` files in the app's temporary folder are ever deleted (`isManagedExtractedFile`).
+- Undo goes through `TimelineManager.restoreTimeline`, which keeps files repointed since the snapshot.
+
 ---
 
 ### Timecode OCR
@@ -2036,6 +2050,49 @@ A flagged reel or clip has no timecode of its own, so its position only means so
 - [ ] Remove `untimecodedPlacements`, `reportFilesPlacedWithoutTimecode()` and its call sites, the `PendingVideoPlacement` field and the extra parameters on `addVideoToTimeline`/`addVideoToTimelineUnchecked`
 - [ ] Remove the `AlertCoordinator` case, the clearing in `applyTimecodeEntry()`, and the chip changes in both clip views
 - [ ] Update Xcode project file
+
+---
+
+### Saved Timeline Zoom
+
+**Status**: Active
+**Added**: 2026-12-01
+
+#### Description
+The timeline zoom is saved with the project and restored on open, like the
+rest of the layout: it rides along with the next save and never marks the
+project as changed. A project with no saved zoom (new, or saved before this
+existed) opens framed on one reel - the reel under the playhead, else the
+first - instead of the whole mostly-empty timeline.
+
+#### Files
+No new files.
+
+#### State Properties
+
+| File | Property | Type | Purpose |
+|------|----------|------|---------|
+| `ProjectDocument.swift` | `ProjectUIState.timelineZoom` | `Double?` | Saved slider position; `nil` = never zoomed |
+| `TimelineViewModel.swift` | `zoomToFitReelRequest` | `Int` | Request counter for framing one reel |
+
+#### Integration Points
+
+| File | Location | Integration Type |
+|------|----------|------------------|
+| `ContentView.swift` | `onChangeCompat(of: timelineViewModel.zoomLevel)` | Writes zoom into `uiState` |
+| `ContentView+Helpers.swift` | `applySavedUIState()` → `restoreTimelineZoom(_:)` | Restores zoom, or requests fit-to-reel |
+| `TimelineAccordionView.swift` | `MultiTrackTimelineView` constructor | Passes `zoomToFitReelRequest` |
+| `MultiTrackTimelineView.swift` | `zoomToFitReel()`, `reelFrameRange()`, `zoomToFit(_:)` | Frames one reel; fit-to-content now shares `zoomToFit(_:)` |
+
+#### Dependencies
+- Depends on: Frame Content on Import (shares the zoom-solving code)
+- Depended by: None
+
+#### Removal Checklist
+- [ ] Remove `timelineZoom` from `ProjectUIState` and `.default`
+- [ ] Remove the zoom `onChangeCompat` in `ContentView` and `restoreTimelineZoom(_:)`
+- [ ] Remove `zoomToFitReelRequest`/`requestZoomToFitReel()` and the view's `zoomToFitReel()`/`reelFrameRange()`
+- [ ] Remove the two zoom tests in `ProjectPersistenceServiceTests`
 
 ---
 

@@ -76,7 +76,10 @@ final class TimelineManager: ObservableObject {
 
     /// The master timeline
     @Published var timeline: Timeline {
-        didSet { markDirty() }
+        didSet {
+            markDirty()
+            scheduleExtractionScan()
+        }
     }
 
     /// Changes only when opening/replacing a project, including reopening the
@@ -85,6 +88,10 @@ final class TimelineManager: ObservableObject {
 
     func replaceProjectTimeline(_ replacement: Timeline) {
         documentSessionID = UUID()
+        // What was repointed belongs to the project being left.
+        repointedReels.removeAll()
+        repointedClips.removeAll()
+        failedExtractionClipIds.removeAll()
         timeline = replacement
     }
 
@@ -122,7 +129,9 @@ final class TimelineManager: ObservableObject {
     // MARK: - Change Tracking
 
     private func markDirty() {
-        hasChanges = true
+        if !isApplyingQuietChange {
+            hasChanges = true
+        }
         onTimelineChanged?()
         for observer in timelineChangeObservers.values {
             observer()
@@ -148,6 +157,206 @@ final class TimelineManager: ObservableObject {
 
     func markClean() {
         hasChanges = false
+    }
+
+    /// Set while a change that is not the user's edit is being applied, so it
+    /// does not leave the project showing unsaved changes.
+    private var isApplyingQuietChange = false
+
+    // MARK: - Undo That Keeps File Repoints
+
+    /// Where a reel or clip was pointed since the project was opened.
+    private struct Repoint {
+        let url: URL
+        let bookmark: Data?
+    }
+
+    private var repointedReels: [UUID: Repoint] = [:]
+    private var repointedClips: [UUID: Repoint] = [:]
+
+    /// Restores a snapshot taken before an edit, for undo, without undoing file moves.
+    ///
+    /// An undo snapshot is the whole timeline as it was. Optimize, copy-in and
+    /// relink all repoint reels and clips at a different file *after* that, and
+    /// restoring the snapshot verbatim points them back at the old one - which
+    /// is a file the user may have moved aside, trashed, or never had again
+    /// (an unplugged drive). The edit is undone; where the media lives is not
+    /// an edit and is kept.
+    ///
+    /// Extracted audio already made for a clip is kept too, and any track whose
+    /// extracted file is gone (a deleted reel's) is re-extracted afterwards.
+    ///
+    /// - Parameter snapshot: The timeline to return to.
+    func restoreTimeline(_ snapshot: Timeline) {
+        var restored = snapshot
+
+        for index in restored.videoReels.indices {
+            if let repoint = repointedReels[restored.videoReels[index].id] {
+                restored.videoReels[index].sourceURL = repoint.url
+                restored.videoReels[index].sourceBookmark = repoint.bookmark
+            }
+        }
+
+        let current = Dictionary(
+            timeline.audioLanes.flatMap(\.clips).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for laneIndex in restored.audioLanes.indices {
+            for clipIndex in restored.audioLanes[laneIndex].clips.indices {
+                var clip = restored.audioLanes[laneIndex].clips[clipIndex]
+                if let repoint = repointedClips[clip.id] {
+                    clip.sourceURL = repoint.url
+                    clip.sourceBookmark = repoint.bookmark
+                }
+                if clip.extractedAudioURL == nil,
+                   let kept = current[clip.id]?.extractedAudioURL,
+                   FileManager.default.fileExists(atPath: kept.path) {
+                    clip.extractedAudioURL = kept
+                }
+                restored.audioLanes[laneIndex].clips[clipIndex] = clip
+            }
+        }
+
+        // An undo is worth another try at anything that failed before.
+        failedExtractionClipIds.removeAll()
+        timeline = restored
+        reextractMissingTracks()
+    }
+
+    // MARK: - Extracted Audio Tracks
+
+    /// One audio track that has to be (re)made from its video.
+    struct TrackExtractionRequest: Equatable {
+        let clipId: UUID
+        let sourceURL: URL
+        let trackIndex: Int
+        let displayName: String
+    }
+
+    /// Writes a track out. The shipped value is ``AudioTrackExtractor``; tests
+    /// replace it so no media is needed.
+    var trackExtractor: @Sendable (URL, Int, UUID) async throws -> URL = { source, track, clipId in
+        try await AudioTrackExtractor.extractTrack(from: source, trackIndex: track, clipId: clipId)
+    }
+
+    /// Called on the main actor once a clip's extracted audio exists again, so
+    /// playback can drop whatever it loaded (or skipped) for that clip.
+    var onExtractedTrackReady: ((UUID) -> Void)?
+
+    /// Called once per pass with a message when tracks could not be extracted.
+    var onTrackExtractionFailed: ((String) -> Void)?
+
+    private var extractionsInFlight: Set<UUID> = []
+    private var failedExtractionClipIds: Set<UUID> = []
+    private var extractionScanPending = false
+    private var extractionTasks: [UUID: Task<Void, Never>] = [:]
+
+    /// Clips on audio track 2 or later of a video whose extracted file is not there.
+    ///
+    /// Track 1 plays from the video itself and a split clip owns its own mono
+    /// file, so neither is listed. A clip whose video cannot be read is left to
+    /// the missing-file flow, and one already being extracted or already failed
+    /// is not asked for again.
+    func clipsNeedingExtraction() -> [TrackExtractionRequest] {
+        var requests: [TrackExtractionRequest] = []
+        for lane in timeline.audioLanes {
+            for clip in lane.clips {
+                guard clip.sourceType == .videoTrack,
+                      (clip.sourceTrackIndex ?? 0) > 0,
+                      clip.sourceChannel == nil,
+                      !extractionsInFlight.contains(clip.id),
+                      !failedExtractionClipIds.contains(clip.id) else { continue }
+                if let extracted = clip.extractedAudioURL,
+                   FileManager.default.fileExists(atPath: extracted.path) {
+                    continue
+                }
+                guard MissingFileResolutionService.isReachable(clip.sourceURL) else { continue }
+                requests.append(TrackExtractionRequest(
+                    clipId: clip.id,
+                    sourceURL: clip.sourceURL,
+                    trackIndex: clip.sourceTrackIndex ?? 0,
+                    displayName: clip.displayName
+                ))
+            }
+        }
+        return requests
+    }
+
+    /// Looks for missing extractions after the current change settles.
+    ///
+    /// Deferred a turn so it never runs inside the property observer that asked,
+    /// and so a burst of edits makes one pass.
+    private func scheduleExtractionScan() {
+        guard !extractionScanPending else { return }
+        extractionScanPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.extractionScanPending = false
+            self.reextractMissingTracks()
+        }
+    }
+
+    /// Extracts every track ``clipsNeedingExtraction()`` lists, one after another.
+    ///
+    /// Uses the extraction service the import uses. The result is stored without
+    /// marking the project changed: the extracted file is a cache the project
+    /// can always remake, not something the user did.
+    ///
+    /// - Returns: The running pass, or `nil` when nothing needed extracting.
+    @discardableResult
+    func reextractMissingTracks() -> Task<Void, Never>? {
+        let requests = clipsNeedingExtraction()
+        guard !requests.isEmpty else { return nil }
+        requests.forEach { extractionsInFlight.insert($0.clipId) }
+
+        let extractor = trackExtractor
+        let passId = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.extractionTasks[passId] = nil }
+            var failures: [(name: String, reason: String)] = []
+            for request in requests {
+                do {
+                    let url = try await extractor(request.sourceURL, request.trackIndex, request.clipId)
+                    self?.finishExtraction(request, url: url)
+                } catch {
+                    self?.extractionsInFlight.remove(request.clipId)
+                    self?.failedExtractionClipIds.insert(request.clipId)
+                    diagnosticLog(.error, .media,
+                        "Could not extract audio track \(request.trackIndex + 1) of \(request.sourceURL.lastPathComponent): \(error.localizedDescription)")
+                    failures.append((request.displayName, error.localizedDescription))
+                }
+            }
+            guard let self, !failures.isEmpty else { return }
+            let noun = failures.count == 1 ? "audio track" : "audio tracks"
+            let detail = failures.map { "\($0.name): \($0.reason)" }.joined(separator: "\n")
+            self.onTrackExtractionFailed?(
+                "Projector could not prepare \(failures.count) \(noun) for playback. "
+                + "They will stay silent until the project is reopened.\n\n\(detail)"
+            )
+        }
+        extractionTasks[passId] = task
+        return task
+    }
+
+    /// Waits for every extraction pass started so far. For tests.
+    func waitForExtractions() async {
+        for task in Array(extractionTasks.values) { await task.value }
+    }
+
+    /// Stores one finished extraction, or discards it if its clip is gone.
+    private func finishExtraction(_ request: TrackExtractionRequest, url: URL) {
+        extractionsInFlight.remove(request.clipId)
+        let stillThere = timeline.audioLanes.contains { $0.clips.contains { $0.id == request.clipId } }
+        guard stillThere else {
+            if AudioTrackExtractor.isManagedExtractedFile(url) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            return
+        }
+        isApplyingQuietChange = true
+        updateExtractedAudioURL(clipId: request.clipId, url: url)
+        isApplyingQuietChange = false
+        onExtractedTrackReady?(request.clipId)
     }
 
     // MARK: - Timecode Formatting
@@ -504,6 +713,10 @@ final class TimelineManager: ObservableObject {
 
         debugPrint("addVideoReel: ENTRY [T+\(elapsed())] - \(url.lastPathComponent)")
 
+        // A different project may be opened while the file is being read; the
+        // reel then belongs to the one that is gone.
+        let session = documentSessionID
+
         // For drop URLs, we have implicit sandbox access that expires after the drop operation.
         // We must create a bookmark AND immediately resolve it to get a persistent security-scoped URL.
 
@@ -569,6 +782,11 @@ final class TimelineManager: ObservableObject {
             sourceFrameRate: frameRate
         )
 
+        guard session == documentSessionID else {
+            resolvedURL.stopAccessingSecurityScopedResource()
+            throw CancellationError()
+        }
+
         // Track the RESOLVED URL for cleanup when reel is removed
         activeSecurityScopedURLs[reel.id] = resolvedURL
 
@@ -580,12 +798,6 @@ final class TimelineManager: ObservableObject {
 
     /// Remove a video reel by ID
     func removeVideoReel(id: UUID) {
-        // Clean up extracted audio files for all clips from this reel
-        // before removing anything
-        if let reel = timeline.videoReels.first(where: { $0.id == id }) {
-            cleanupExtractedAudioFiles(for: reel.sourceURL)
-        }
-
         // Release security-scoped access when reel is removed
         if let url = activeSecurityScopedURLs.removeValue(forKey: id) {
             url.stopAccessingSecurityScopedResource()
@@ -594,19 +806,57 @@ final class TimelineManager: ObservableObject {
         shrinkTimelineToContent()
     }
 
-    /// Delete any extracted audio files for clips from a source URL.
+    /// Remove reels together with the audio that belongs to them.
     ///
-    /// Called when removing a video reel to clean up temporary files created
-    /// for multi-track audio extraction.
-    private func cleanupExtractedAudioFiles(for sourceURL: URL) {
-        for lane in timeline.audioLanes {
-            for clip in lane.clips where clip.sourceURL == sourceURL {
-                if let extractedURL = clip.extractedAudioURL {
-                    try? FileManager.default.removeItem(at: extractedURL)
-                    debugPrint("TimelineManager: cleaned up \(extractedURL.lastPathComponent)")
+    /// A reel's own audio is the `videoTrack` clips that match it exactly, and
+    /// its lanes are the ones it owns. Deleting a reel from the timeline takes
+    /// both; changing the project's frame rate removes reels and must too, or
+    /// their audio is left playing against no picture. Lanes this empties are
+    /// removed; lanes that were already empty are not the removal's business.
+    ///
+    /// - Parameter ids: The reels to remove.
+    func removeVideoReelsWithAudio(ids: [UUID]) {
+        let reels = timeline.videoReels.filter { ids.contains($0.id) }
+        guard !reels.isEmpty else { return }
+
+        let laneIdsWithClips = Set(timeline.audioLanes.filter { !$0.clips.isEmpty }.map(\.id))
+
+        for reel in reels {
+            for lane in timeline.audioLanes {
+                let linked = lane.clips.filter {
+                    $0.sourceType == .videoTrack
+                        && $0.sourceURL == reel.sourceURL
+                        && $0.sourceStartFrame == reel.sourceStartFrame
+                        && $0.durationFrames == reel.durationFrames
+                        && $0.timelineStartFrame == reel.timelineStartFrame
+                }
+                for clip in linked {
+                    removeAudioClip(clipId: clip.id, fromLane: lane.id)
                 }
             }
+            removeLanesOwned(byReel: reel.id, sourceURL: reel.sourceURL)
+            removeVideoReel(id: reel.id)
         }
+
+        for lane in timeline.audioLanes where lane.clips.isEmpty && laneIdsWithClips.contains(lane.id) {
+            removeAudioLane(id: lane.id)
+        }
+    }
+
+    /// Delete one clip's extracted file, unless the file is not ours or another clip uses it.
+    ///
+    /// Only files the extractor wrote, in the app's own temporary folder, are
+    /// ever touched - a clip's saved path is not trusted as a place to delete.
+    /// Undo is not hurt: a restored clip whose file is gone is extracted again.
+    private func deleteExtractedAudio(of clip: AudioClip) {
+        guard let extractedURL = clip.extractedAudioURL,
+              AudioTrackExtractor.isManagedExtractedFile(extractedURL) else { return }
+        let sharedWithAnother = timeline.audioLanes.contains { lane in
+            lane.clips.contains { $0.id != clip.id && $0.extractedAudioURL == extractedURL }
+        }
+        guard !sharedWithAnother else { return }
+        try? FileManager.default.removeItem(at: extractedURL)
+        debugPrint("TimelineManager: cleaned up \(extractedURL.lastPathComponent)")
     }
 
     /// Move a video reel to a new timeline position
@@ -676,6 +926,8 @@ final class TimelineManager: ObservableObject {
         if var reel = timeline.videoReels.first(where: { $0.id == id }) {
             reel.sourceURL = newURL
             reel.sourceBookmark = try? newURL.bookmarkData(options: .withSecurityScope)
+            repointedReels[id] = Repoint(url: newURL, bookmark: reel.sourceBookmark)
+            failedExtractionClipIds.removeAll()
             timeline.updateVideoReel(reel)
         }
     }
@@ -1084,6 +1336,7 @@ final class TimelineManager: ObservableObject {
         guard timeline.audioLanes.contains(where: { $0.id == laneId }) else {
             return nil
         }
+        let session = documentSessionID
 
         // Start security-scoped access before creating bookmark
         let didStartAccess = url.startAccessingSecurityScopedResource()
@@ -1134,6 +1387,9 @@ final class TimelineManager: ObservableObject {
             channelCount: channelCount,
             sampleRate: sampleRate
         )
+
+        // The project this was meant for may have been replaced while the file was read.
+        guard session == documentSessionID else { throw CancellationError() }
 
         // Explicitly notify observers before mutation to ensure SwiftUI sees the change
         objectWillChange.send()
@@ -1248,6 +1504,11 @@ final class TimelineManager: ObservableObject {
 
     /// Remove an audio clip from a lane
     func removeAudioClip(clipId: UUID, fromLane laneId: UUID) {
+        if let clip = timeline.audioLanes.first(where: { $0.id == laneId })?
+            .clips.first(where: { $0.id == clipId }) {
+            // Its extracted audio is a cache; undo remakes it if the clip returns.
+            deleteExtractedAudio(of: clip)
+        }
         timeline.removeClip(clipId: clipId, fromLane: laneId)
         shrinkTimelineToContent()
     }
@@ -1358,6 +1619,8 @@ final class TimelineManager: ObservableObject {
            var clip = timeline.audioLanes[laneIndex].clips.first(where: { $0.id == clipId }) {
             clip.sourceURL = newURL
             clip.sourceBookmark = try? newURL.bookmarkData(options: .withSecurityScope)
+            repointedClips[clipId] = Repoint(url: newURL, bookmark: clip.sourceBookmark)
+            failedExtractionClipIds.removeAll()
             timeline.audioLanes[laneIndex].updateClip(clip)
         }
     }

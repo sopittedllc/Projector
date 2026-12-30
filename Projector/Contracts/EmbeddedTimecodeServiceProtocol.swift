@@ -20,6 +20,8 @@ enum TimecodeSource: String, Sendable, Equatable {
     case xmpMetadata = "XMP Metadata"
     /// Timecode from ProRes format description extensions
     case proResMetadata = "ProRes Metadata"
+    /// Sample-accurate TimeReference of a Broadcast Wave `bext` chunk
+    case bwfTimeReference = "BWF Time Reference"
 }
 
 // MARK: - Batch Timecode Types
@@ -102,6 +104,16 @@ struct EmbeddedTimecodeResult: Sendable, Equatable {
     /// Whether the timecode uses drop-frame format
     let isDropFrame: Bool
 
+    /// The position as exact elapsed seconds, when the source states one.
+    ///
+    /// A Broadcast Wave file stamps a sample count, not a frame count. Turning
+    /// that into frames at some assumed rate and converting again to the
+    /// project's loses the remainder at the first step - a stem could land up
+    /// to a frame early. When this is set, ``convertedFrames(to:)`` counts how
+    /// many of the target's frames really elapse in these seconds and ignores
+    /// `timecodeFrames`, which then only serves display.
+    var exactSeconds: Double? = nil
+
     /// This timecode as a frame count on another rate's counting grid.
     ///
     /// ## Grids, not speeds
@@ -123,6 +135,15 @@ struct EmbeddedTimecodeResult: Sendable, Equatable {
     /// - Parameter targetFrameRate: Rate whose grid the count is wanted on.
     /// - Returns: Frame count on that grid.
     func convertedFrames(to targetFrameRate: Double) -> Int {
+        if let exactSeconds {
+            // Real elapsed time, so the real rate - not the counting grid. An
+            // hour of 23.976 timecode lasts 3603.6 seconds; counting those at
+            // 24 put a stem stamped 01:00:00:00 at 01:00:03:14.
+            // To the nearest frame: a sample count rarely falls exactly on one.
+            let rate = Self.exactRate(for: targetFrameRate)
+            guard rate > 0 else { return timecodeFrames }
+            return Int((exactSeconds * rate).rounded())
+        }
         let sourceGrid = Self.countingGrid(for: frameRate)
         let targetGrid = Self.countingGrid(for: targetFrameRate)
         guard sourceGrid > 0, targetGrid > 0 else { return timecodeFrames }
@@ -137,6 +158,18 @@ struct EmbeddedTimecodeResult: Sendable, Equatable {
     /// moves it as far as half a frame.
     private static func countingGrid(for frameRate: Double) -> Double {
         frameRate.rounded()
+    }
+
+    /// Slow-down of an NTSC rate from its integer cousin.
+    private static let ntscPulldown = 1000.0 / 1001.0
+
+    /// Frames that really elapse per second: 23.976 is exactly 24000/1001.
+    ///
+    /// Rates arrive rounded ("23.976"), and over the hours since midnight that
+    /// rounding alone adds up to a frame.
+    private static func exactRate(for frameRate: Double) -> Double {
+        let grid = countingGrid(for: frameRate)
+        return frameRate == grid ? grid : grid * ntscPulldown
     }
 }
 

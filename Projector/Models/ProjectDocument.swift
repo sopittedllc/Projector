@@ -27,7 +27,12 @@ final class ProjectDocument: ObservableObject {
 
     /// The master timeline with video reels and audio lanes
     @Published var timeline: Timeline {
-        didSet { markDirty() }
+        didSet {
+            // Extracted audio is a cache the project remakes on open; storing a
+            // fresh one is not a change the user made.
+            guard !timeline.isEqualIgnoringExtractedAudio(to: oldValue) else { return }
+            markDirty()
+        }
     }
 
     /// Media library containing all imported media files
@@ -332,6 +337,35 @@ final class ProjectDocument: ObservableObject {
     }
 }
 
+// MARK: - Extracted Audio
+
+extension Timeline {
+    /// Whether two timelines are the same apart from where clips keep their extracted audio.
+    ///
+    /// `extractedAudioURL` points into the app's temporary folder at a file the
+    /// project can always remake. Recording one - after an import, or after a
+    /// re-extraction on open - must not leave the project looking edited.
+    ///
+    /// - Parameter other: The timeline to compare with.
+    /// - Returns: `true` if nothing differs but extracted-audio paths.
+    func isEqualIgnoringExtractedAudio(to other: Timeline) -> Bool {
+        if self == other { return true }
+        guard config == other.config,
+              videoReels == other.videoReels,
+              audioLanes.count == other.audioLanes.count else { return false }
+
+        for (lhs, rhs) in zip(audioLanes, other.audioLanes) where lhs != rhs {
+            guard lhs.clips.count == rhs.clips.count else { return false }
+            var lhsBare = lhs
+            var rhsBare = rhs
+            for index in lhsBare.clips.indices { lhsBare.clips[index].extractedAudioURL = nil }
+            for index in rhsBare.clips.indices { rhsBare.clips[index].extractedAudioURL = nil }
+            if lhsBare != rhsBare { return false }
+        }
+        return true
+    }
+}
+
 // MARK: - Project UI State
 
 /// Window geometry and panel states saved with the project, so a project
@@ -388,6 +422,15 @@ struct ProjectUIState: Codable, Equatable {
     /// Whether the Media panel was expanded.
     var mediaPanelExpanded: Bool
 
+    // MARK: Timeline
+
+    /// Timeline zoom, as the slider position (0 = whole timeline, 1 = closest).
+    ///
+    /// `nil` when the project has never been zoomed - including every project
+    /// saved before zoom was kept - and the timeline then frames one reel on
+    /// open instead of showing it as a sliver of the whole timeline.
+    var timelineZoom: Double?
+
     /// Defaults for a brand new project.
     static let `default` = ProjectUIState(
         mainWindowFrame: nil,
@@ -398,7 +441,8 @@ struct ProjectUIState: Codable, Equatable {
         timelineExpandedHeight: nil,
         timelineExpanded: true,
         settingsExpanded: false,
-        mediaPanelExpanded: true
+        mediaPanelExpanded: true,
+        timelineZoom: nil
     )
 }
 

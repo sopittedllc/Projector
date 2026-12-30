@@ -197,6 +197,8 @@ extension ContentView {
         isProcessingTimecodeDetection = true
         beginImportUndo()
 
+        let session = timelineManager.documentSessionID
+
         Task { @MainActor in
             defer { isProcessingTimecodeDetection = false }
 
@@ -250,6 +252,9 @@ extension ContentView {
                 debugPrint("handleMixedBatchDrop: nothing carried timecode, all held in Media")
                 return
             }
+
+            // A different project was opened while timecode was being read.
+            guard session == timelineManager.documentSessionID else { return }
 
             // For single video + no audio, use existing single-file flow
             if placeableVideoURLs.count == 1 && placeableAudioURLs.isEmpty {
@@ -338,6 +343,8 @@ extension ContentView {
             debugPrint("handleMixedBatchDrop: placing \(allItems.filter { $0.mediaType == .audio }.count) audio item(s)")
             var overlapping: [URL] = []
             for item in allItems where item.mediaType == .audio {
+                // A different project was opened part way through the batch.
+                guard session == timelineManager.documentSessionID else { return }
                 guard let laneId = item.targetLaneId else {
                     debugPrint("handleMixedBatchDrop: '\(item.url.lastPathComponent)' has no targetLaneId, SKIPPED")
                     continue
@@ -533,6 +540,8 @@ extension ContentView {
         // and is passing it in, so leave its answer alone.
         var placement = PendingVideoPlacement(dropFrame: atFrame)
         placement.placedWithoutTimecode = placedWithoutTimecode
+        // A different project may be opened while the file is read below.
+        let session = timelineManager.documentSessionID
         if checkTimecode {
             placement.filenameTimecode = detectTimecodeFromFilename(url.lastPathComponent)
             placement.metadata = await embeddedTimecodeService.detectTimecode(from: url, bookmark: nil)
@@ -547,6 +556,15 @@ extension ContentView {
         do {
             // Detect video frame rate and duration first
             let videoProperties = try await MediaInspection.videoProperties(of: url)
+
+            // Opened over while the file was being read: this import belongs to
+            // a project that is no longer there, and must not set the new one's
+            // frame rate or place anything in it.
+            guard session == timelineManager.documentSessionID else {
+                isLoadingMedia = false
+                splitHardPannedReelsIfBatchComplete(candidate: nil)
+                return
+            }
 
             // Probed before placement but reported after it. A reel whose codec is
             // missing still has valid timecode, duration and frame rate, so it is
@@ -710,6 +728,9 @@ extension ContentView {
 
         debugPrint("addVideoToTimeline: ENTRY [T+\(elapsed())] - \(url.lastPathComponent)")
 
+        // A different project may be opened while this import is still running.
+        let session = timelineManager.documentSessionID
+
         do {
             // Import to media library first (if not already there)
             let mediaItem = try await mediaLibrary.importFile(from: url)
@@ -744,6 +765,11 @@ extension ContentView {
             // Check for audio tracks and create lanes + placeholder clips for ALL tracks
             // This ensures audio regions appear in UI right away, before extraction completes
             let audioResults = await prepareAudioLanesForAllTracks(for: reel)
+            guard session == timelineManager.documentSessionID else {
+                isLoadingMedia = false
+                splitHardPannedReelsIfBatchComplete(candidate: nil)
+                return
+            }
             // Those clips took the reel's URL as of the call above.
             let currentURL = mediaCopyIn.settle(itemID: mediaItem.id, placedAt: placedURL)
             debugPrint("addVideoToTimeline: Audio lanes + clips prepared (\(audioResults.count) tracks) [T+\(elapsed())]")
@@ -769,31 +795,11 @@ extension ContentView {
                 return
             }
 
-            // For tracks 1+, extract in background and update extractedAudioURL
-            // Track 0 plays directly from the video container (no extraction needed)
-            for result in audioResults where result.trackIndex > 0 {
-                Task(priority: .utility) {
-                    // The copy may have landed since this was captured.
-                    guard let sourceURL = await self.currentSourceURL(ofReel: reel.id) else { return }
-                    do {
-                        let extractedURL = try await AudioTrackExtractor.extractTrack(
-                            from: sourceURL,
-                            trackIndex: result.trackIndex,
-                            clipId: result.clipId
-                        )
-                        await MainActor.run {
-                            self.timelineManager.updateExtractedAudioURL(
-                                clipId: result.clipId,
-                                url: extractedURL
-                            )
-                            self.playbackEngine.invalidateAudioClip(id: result.clipId)
-                        }
-                        debugPrint("addVideoToTimeline: Extracted track \(result.trackIndex) for \(reel.displayName)")
-                    } catch {
-                        debugPrint("addVideoToTimeline: Failed to extract track \(result.trackIndex): \(error)")
-                    }
-                }
-            }
+            // Tracks 1+ are extracted in the background by the timeline, which
+            // also remakes them whenever a project, relink or undo brings back a
+            // clip whose file is gone. Asked now rather than waiting for its
+            // next pass; clips already being extracted are not started twice.
+            timelineManager.reextractMissingTracks()
 
             // Only track 0 is analyzed for hard panning (it's the primary audio track)
             if let firstResult = audioResults.first(where: { $0.trackIndex == 0 }) {
@@ -815,6 +821,11 @@ extension ContentView {
                 // No track 0 somehow, still report to batch
                 splitHardPannedReelsIfBatchComplete(candidate: nil)
             }
+        } catch is CancellationError {
+            // The project was replaced mid-import; nothing of it belongs anywhere now.
+            debugPrint("addVideoToTimeline: CANCELLED [T+\(elapsed())] - project replaced")
+            isLoadingMedia = false
+            splitHardPannedReelsIfBatchComplete(candidate: nil)
         } catch {
             debugPrint("addVideoToTimeline: FAILED [T+\(elapsed())] - \(error)")
             isLoadingMedia = false
@@ -827,10 +838,13 @@ extension ContentView {
     func handleFPSConflictChangeProject() {
         guard let url = pendingVideoURL, let fps = pendingVideoFPS else { return }
 
-        // Remove all existing video reels
-        for reel in timelineManager.timeline.videoReels {
-            timelineManager.removeVideoReel(id: reel.id)
-            thumbnailCache.remove(reelId: reel.id)
+        // Remove all existing video reels, and the audio and lanes that belong
+        // to them - as deleting a reel does. Left behind, that audio would play
+        // against no picture.
+        let removedReelIds = timelineManager.timeline.videoReels.map(\.id)
+        timelineManager.removeVideoReelsWithAudio(ids: removedReelIds)
+        for reelId in removedReelIds {
+            thumbnailCache.remove(reelId: reelId)
         }
 
         // Update project FPS
@@ -941,6 +955,10 @@ extension ContentView {
                 debugPrint("addAudioToTimeline: VERIFY - lane[\(idx)] '\(lane.name)' has \(lane.clips.count) clips")
             }
             return clip
+        } catch is CancellationError {
+            // The project was replaced mid-import.
+            debugPrint("addAudioToTimeline: CANCELLED - project replaced")
+            return nil
         } catch {
             debugPrint("addAudioToTimeline: ERROR - \(error.localizedDescription)")
             alerts.show(.error(error.localizedDescription))
@@ -980,8 +998,11 @@ extension ContentView {
     /// - Parameter reel: The video reel to check for audio tracks.
     /// - Returns: Array of results, one per audio track. Empty if no audio tracks.
     private func prepareAudioLanesForAllTracks(for reel: VideoReel) async -> [AudioTrackResult] {
+        let session = timelineManager.documentSessionID
         do {
             let audioTracks = try await MediaInspection.audioTracks(of: reel.sourceURL)
+            // Another project was opened while the tracks were read.
+            guard session == timelineManager.documentSessionID else { return [] }
             guard !audioTracks.isEmpty else {
                 debugPrint("prepareAudioLanesForAllTracks: No audio tracks found")
                 return []
@@ -1144,7 +1165,7 @@ extension ContentView {
         // the import left them.
         let previousTimeline = timelineManager.timeline
         undoManager?.registerUndo(withTarget: timelineManager) { manager in
-            manager.timeline = previousTimeline
+            manager.restoreTimeline(previousTimeline)
         }
         undoManager?.setActionName(
             batch.count == 1 ? "Split Hard-Panned Audio" : "Split \(batch.count) Hard-Panned Reels"
@@ -1338,7 +1359,15 @@ extension ContentView {
         // waiting on reels that are never coming.
         splitOffers.expect(importable.count)
 
+        let session = timelineManager.documentSessionID
         for url in importable {
+            // A different project was opened part way through the batch: the
+            // rest of its files are not the new project's to import.
+            guard session == timelineManager.documentSessionID else {
+                splitHardPannedReelsIfBatchComplete(candidate: nil)
+                continue
+            }
+
             // Skip duplicates
             let isPlaced = placedFileMatcher(for: url)
             if timelineManager.timeline.videoReels.contains(where: { isPlaced($0.sourceURL) }) {
@@ -1426,7 +1455,7 @@ extension ContentView {
         guard timelineManager.timeline != before else { return }
 
         undoManager?.registerUndo(withTarget: timelineManager) { manager in
-            manager.timeline = before
+            manager.restoreTimeline(before)
         }
         undoManager?.setActionName("Import Media")
     }
@@ -1596,7 +1625,7 @@ extension ContentView {
 
         let previousTimeline = timelineManager.timeline
         undoManager?.registerUndo(withTarget: timelineManager) { manager in
-            manager.timeline = previousTimeline
+            manager.restoreTimeline(previousTimeline)
         }
         undoManager?.setActionName("Move Stem to Picture")
 
@@ -1834,8 +1863,11 @@ extension ContentView {
     func addAudioFilesAtEmbeddedTimecode(items: [BatchTimecodeItem], laneId: UUID, fallbackFrame: Int) async {
         var nextSequentialFrame = fallbackFrame
         var overlapping: [URL] = []
+        let session = timelineManager.documentSessionID
 
         for item in items {
+            // A different project was opened part way through the batch.
+            guard session == timelineManager.documentSessionID else { return }
             // Relative to the timeline's start, like every other placement.
             let targetFrame = placementFrame(
                 metadata: item.detectedTimecode,

@@ -461,6 +461,19 @@ public final class MIDISyncViewModel: ObservableObject {
 
     // MARK: - Private Helpers
 
+    /// Writes `value` to a published property only if it differs.
+    ///
+    /// - Parameters:
+    ///   - keyPath: The property to update.
+    ///   - value: The value the latest state carries.
+    private func assign<Value: Equatable>(
+        _ keyPath: ReferenceWritableKeyPath<MIDISyncViewModel, Value>,
+        _ value: Value
+    ) {
+        guard self[keyPath: keyPath] != value else { return }
+        self[keyPath: keyPath] = value
+    }
+
     /// Subscribes to the service's state stream and updates published properties.
     ///
     /// This method starts a background task that continuously listens for
@@ -481,30 +494,35 @@ public final class MIDISyncViewModel: ObservableObject {
                     diagnosticLog(.info, .midi, "MIDI input: \(state.selectedInputName ?? "none")")
                 }
 
-                // Update all published properties atomically
-                self.pendingLock = state.pendingLock
-                self.mtcState = state.mtcState
-                self.mtcTimecode = state.mtcTimecode
-                self.isReceivingMTC = state.isReceivingMTC
-                self.lastMMCCommand = state.lastMMCCommand
-                self.incomingSignal = state.incomingSignal
-                self.incomingFrameRate = state.incomingFrameRate
-                self.isExternallyControlled = state.isExternallyControlled
-                self.selectedInputName = state.selectedInputName
-                self.availableInputs = state.availableInputs
-                self.localFrameRate = state.localFrameRate
+                // Only what changed. This stream ticks on the idle heartbeat and
+                // on every incoming frame, and every assignment to a
+                // `@Published` property announces a change - equal or not - to
+                // everything observing it. Reassigning every one on every
+                // tick re-evaluated each view that reads any of them, twice a
+                // second with nothing happening and far more while rolling.
+                self.assign(\.pendingLock, state.pendingLock)
+                self.assign(\.mtcState, state.mtcState)
+                self.assign(\.mtcTimecode, state.mtcTimecode)
+                self.assign(\.isReceivingMTC, state.isReceivingMTC)
+                self.assign(\.lastMMCCommand, state.lastMMCCommand)
+                self.assign(\.incomingSignal, state.incomingSignal)
+                self.assign(\.incomingFrameRate, state.incomingFrameRate)
+                self.assign(\.isExternallyControlled, state.isExternallyControlled)
+                self.assign(\.selectedInputName, state.selectedInputName)
+                self.assign(\.availableInputs, state.availableInputs)
+                self.assign(\.localFrameRate, state.localFrameRate)
 
                 // Sync quality metrics
-                self.lockProgress = state.lockProgress
-                self.lockFramesRequired = state.lockFramesRequired
-                self.dropoutCounter = state.dropoutCounter
-                self.dropoutFramesAllowed = state.dropoutFramesAllowed
-                self.syncDuration = state.syncDuration
-                self.lastQFTimestamp = state.lastQFTimestamp
+                self.assign(\.lockProgress, state.lockProgress)
+                self.assign(\.lockFramesRequired, state.lockFramesRequired)
+                self.assign(\.dropoutCounter, state.dropoutCounter)
+                self.assign(\.dropoutFramesAllowed, state.dropoutFramesAllowed)
+                self.assign(\.syncDuration, state.syncDuration)
+                self.assign(\.lastQFTimestamp, state.lastQFTimestamp)
 
                 // Drift metrics
-                self.driftFrames = state.driftFrames
-                self.driftStatus = state.driftStatus
+                self.assign(\.driftFrames, state.driftFrames)
+                self.assign(\.driftStatus, state.driftStatus)
             }
         }
     }

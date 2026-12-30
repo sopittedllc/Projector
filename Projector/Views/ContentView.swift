@@ -353,6 +353,7 @@ struct ContentView: View {
             handleUITestDropIfNeeded()
             #endif
             setupPersistenceServiceCallbacks()
+            reapplySavedUIStateOnOpen()
             setupMediaImportCoordinatorCallbacks()
 
             // Show onboarding for first-time users (replaces welcome overlay)
@@ -365,14 +366,11 @@ struct ContentView: View {
             AppDelegate.hasUnsavedChanges = hasChanges
         }
         // Save handlers - selector-backed commands bypass AppKit's Save validation
-        .onReceive(NotificationCenter.default.publisher(for: .saveProject)) { _ in
-            if !persistenceService.saveProject() {
-                showSaveProjectSheetViaCoordinator()  // No file URL, show Save As
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .saveProjectAs)) { _ in
-            showSaveProjectSheetViaCoordinator()
-        }
+        .modifier(SaveCommandObservers(
+            onSave: { handleSaveCommand() },
+            onSaveAs: { handleSaveAsCommand() },
+            onSaveRequested: { request in handleSaveRequest(request) }
+        ))
         .onReceive(NotificationCenter.default.publisher(for: .openProjectFile)) { notification in
             debugPrint("ContentView: received openProjectFile notification")
             if let url = notification.object as? URL {
@@ -519,8 +517,17 @@ struct ContentView: View {
         .onChangeCompat(of: timelineViewModel.isExpanded) { newValue in
             projectDocument.updateUIState { $0.timelineExpanded = newValue }
         }
-        // Reapply when a different project is opened.
-        .onChangeCompat(of: projectDocument.fileURL) { _ in applySavedUIState() }
+        .onChangeCompat(of: timelineViewModel.zoomLevel) { newValue in
+            projectDocument.updateUIState { $0.timelineZoom = Double(newValue) }
+        }
+        // Reapply when a new project replaces the current one. Opening is
+        // handled where the open completes (`reapplySavedUIStateOnOpen`); a
+        // project that merely gains a file URL by being saved keeps the layout
+        // the user is looking at - applying "saved" state then re-framed the
+        // timeline under them on the first Save.
+        .onChangeCompat(of: projectDocument.fileURL) { newURL in
+            if Self.shouldReapplySavedUIState(fileURLChangedTo: newURL) { applySavedUIState() }
+        }
         .simultaneousGesture(
             TapGesture().onEnded {
                 dismissTimecodeEditing()
@@ -731,7 +738,7 @@ struct ContentView: View {
                 let laneNumber = timelineManager.timeline.audioLanes.count + 1
                 _ = timelineManager.addAudioLane(name: "Audio \(laneNumber)")
                 undoManager?.registerUndo(withTarget: timelineManager) { manager in
-                    manager.timeline = previousTimeline
+                    manager.restoreTimeline(previousTimeline)
                 }
                 undoManager?.setActionName("Add Audio Lane")
                 timelineViewModel.expandIfNeeded()
@@ -817,6 +824,115 @@ struct ContentView: View {
     ContentView()
 }
 
+
+// MARK: - Save Commands
+
+extension ContentView {
+
+    /// Whether a change of the document's file URL means a different project
+    /// replaced this one, rather than this one being saved.
+    ///
+    /// A save gives an untitled project a URL (and Save As changes it), neither
+    /// of which has any saved layout to apply. Only a project reset to untitled
+    /// - a URL of `nil` - is a replacement seen from here; opening reports itself
+    /// through the persistence service.
+    static func shouldReapplySavedUIState(fileURLChangedTo newURL: URL?) -> Bool {
+        newURL == nil
+    }
+
+    /// Applies the opened project's saved layout once the open has completed.
+    ///
+    /// Chained onto the persistence service's open callback rather than inferred
+    /// from the URL changing, which a save changes too. Must run after
+    /// `setupPersistenceServiceCallbacks()`, so it wraps what that installed.
+    func reapplySavedUIStateOnOpen() {
+        let existing = persistenceService.onProjectDidOpen
+        persistenceService.onProjectDidOpen = { [self] in
+            existing?()
+            applySavedUIState()
+        }
+    }
+
+    /// Save (Cmd-S, File > Save Project).
+    ///
+    /// Does nothing while a Save sheet is up or queued: a second press would
+    /// queue a second sheet that appeared the moment the first was answered.
+    func handleSaveCommand() {
+        guard !alerts.hasSaveSheetActiveOrQueued else { return }
+        saveProject(answering: nil)
+    }
+
+    /// Save As (Cmd-Shift-S). Ignored while a Save sheet is up or queued.
+    func handleSaveAsCommand() {
+        guard !alerts.hasSaveSheetActiveOrQueued else { return }
+        presentSaveSheet(answering: nil)
+    }
+
+    /// Save on behalf of quit or close, which continue only if it succeeded.
+    func handleSaveRequest(_ request: SaveRequest) {
+        guard !alerts.hasSaveSheetActiveOrQueued else {
+            // A sheet is already open for the user to answer; they are not done.
+            request.finish(saved: false)
+            return
+        }
+        saveProject(answering: request)
+    }
+
+    /// Saves in place, or asks where when the project has no file yet.
+    private func saveProject(answering request: SaveRequest?) {
+        if persistenceService.saveProject() {
+            request?.finish(saved: true)
+        } else if projectDocument.fileURL != nil {
+            // The project has a file and writing it failed; the error is already
+            // shown. Offering Save As here would hide that behind a sheet that
+            // looks like an ordinary first save.
+            request?.finish(saved: false)
+        } else {
+            presentSaveSheet(answering: request)
+        }
+    }
+
+    /// Raises the Save sheet. `request`, if any, is answered by the sheet:
+    /// saved or failed by its Save button, not saved by any other way out.
+    private func presentSaveSheet(answering request: SaveRequest?) {
+        let service = persistenceService
+        alerts.show(
+            .saveProject(content: AnyView(
+                SaveProjectSheet(
+                    onSave: { url in
+                        let saved = service.handleProjectSave(to: url)
+                        request?.finish(saved: saved)
+                    },
+                    initialDirectoryURL: timelineManager.timeline.videoReels.first?
+                        .sourceURL.deletingLastPathComponent()
+                )
+            )),
+            onDismiss: { request?.finish(saved: false) }
+        )
+    }
+}
+
+/// The three ways the app is asked to save, observed as one modifier.
+///
+/// Kept out of `ContentView.body`, which sits at the Swift type-checker's limit.
+private struct SaveCommandObservers: ViewModifier {
+    let onSave: () -> Void
+    let onSaveAs: () -> Void
+    let onSaveRequested: (SaveRequest) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .saveProject)) { _ in
+                onSave()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .saveProjectAs)) { _ in
+                onSaveAs()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .projectorSaveRequested)) { note in
+                if let request = note.object as? SaveRequest { onSaveRequested(request) }
+            }
+    }
+}
 
 // MARK: - App Lifecycle Observers
 

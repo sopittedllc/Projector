@@ -48,6 +48,7 @@
 		B1294F5A2F7C9F1600783FA8 /* TransportActorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1294F592F7C9F1600783FA8 /* TransportActorTests.swift */; };
 		B1294F5B2F7C9F1600783FA8 /* PlaybackEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1294F562F7C9F1600783FA8 /* PlaybackEngineTests.swift */; };
 		B1294F5C2F7C9F1600783FA8 /* TimelineManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1294F582F7C9F1600783FA8 /* TimelineManagerTests.swift */; };
+		PKG2DATASAFETY00000002 /* ProjectDataSafetyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PKG2DATASAFETY00000001 /* ProjectDataSafetyTests.swift */; };
 		HPS001SPLITTEST0002 /* HardPannedSplitTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HPS001SPLITTEST0001 /* HardPannedSplitTests.swift */; };
 		APA001PANTEST000002 /* AudioPanningAnalyzerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA001PANTEST000001 /* AudioPanningAnalyzerTests.swift */; };
 		TCFRTEST0000002 /* TimecodeFrameRateNearestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = TCFRTEST0000001 /* TimecodeFrameRateNearestTests.swift */; };
@@ -269,6 +270,7 @@
 		B1294F562F7C9F1600783FA8 /* PlaybackEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackEngineTests.swift; sourceTree = "<group>"; };
 		B1294F572F7C9F1600783FA8 /* TimelineActorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineActorTests.swift; sourceTree = "<group>"; };
 		B1294F582F7C9F1600783FA8 /* TimelineManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineManagerTests.swift; sourceTree = "<group>"; };
+		PKG2DATASAFETY00000001 /* ProjectDataSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectDataSafetyTests.swift; sourceTree = "<group>"; };
 		HPS001SPLITTEST0001 /* HardPannedSplitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardPannedSplitTests.swift; sourceTree = "<group>"; };
 		APA001PANTEST000001 /* AudioPanningAnalyzerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPanningAnalyzerTests.swift; sourceTree = "<group>"; };
 		TCFRTEST0000001 /* TimecodeFrameRateNearestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimecodeFrameRateNearestTests.swift; sourceTree = "<group>"; };
@@ -470,6 +472,7 @@
 				B1294F562F7C9F1600783FA8 /* PlaybackEngineTests.swift */,
 				B1294F572F7C9F1600783FA8 /* TimelineActorTests.swift */,
 				B1294F582F7C9F1600783FA8 /* TimelineManagerTests.swift */,
+				PKG2DATASAFETY00000001 /* ProjectDataSafetyTests.swift */,
 				HPS001SPLITTEST0001 /* HardPannedSplitTests.swift */,
 				VOLAUTOTEST00000001 /* VolumeAutomationTests.swift */,
 				VOLAUTOGAINTEST0001 /* AutomationGainTableTests.swift */,
@@ -974,6 +977,7 @@
 				B1294F5A2F7C9F1600783FA8 /* TransportActorTests.swift in Sources */,
 				B1294F5B2F7C9F1600783FA8 /* PlaybackEngineTests.swift in Sources */,
 				B1294F5C2F7C9F1600783FA8 /* TimelineManagerTests.swift in Sources */,
+				PKG2DATASAFETY00000002 /* ProjectDataSafetyTests.swift in Sources */,
 				HPS001SPLITTEST0002 /* HardPannedSplitTests.swift in Sources */,
 				VOLAUTOTEST00000002 /* VolumeAutomationTests.swift in Sources */,
 				VOLAUTOGAINTEST0002 /* AutomationGainTableTests.swift in Sources */,

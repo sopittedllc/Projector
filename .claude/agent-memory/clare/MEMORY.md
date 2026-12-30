@@ -1,2 +1,3 @@
 - [Dual drop paths in MultiTrackTimelineView](multitracktimelineview_dual_drop_paths.md) — always confirm DragCaptureView actually calls the function you're reviewing; a whole NSItemProvider subsystem is dead code
+- [Per-frame re-render is load-bearing (2026-12-29)](projector_per_frame_rerender_is_load_bearing.md) — parents observe PlaybackEngine; timeline playhead-follow relies on it
 - [Mixed-drop fix targeted dead code (2026-08-08)](projector_mixed_drop_fix_targeted_dead_code.md) — handleEmptyAudioDrop fix is unreachable; real bug lives in audioCandidate(from:)/handleNewLanePerformDrop

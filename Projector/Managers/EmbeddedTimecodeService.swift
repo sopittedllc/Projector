@@ -821,41 +821,37 @@ actor EmbeddedTimecodeService: EmbeddedTimecodeServiceProtocol {
         let timeReference = readUInt64LE(from: bext, at: 338)
         debugPrint("EmbeddedTimecodeService: BWF TimeReference = \(timeReference) samples")
 
-        if timeReference > 0 {
-            // Convert samples to timecode
-            // TimeReference is sample count since midnight
+        if timeReference > 0, sampleRate > 0 {
+            // TimeReference is the sample count since midnight: exact seconds,
+            // which carry no frame rate. They are kept as seconds so the
+            // project's own grid decides the frame (see
+            // `EmbeddedTimecodeResult.exactSeconds`); the 24 fps count below is
+            // only what the result shows.
             let secondsSinceMidnight = Double(timeReference) / Double(sampleRate)
+            let displayRate = Self.bwfDisplayFrameRate
+            let displayFrames = Int(secondsSinceMidnight * displayRate)
 
-            // Assume 24fps for timecode display (common for audio production)
-            // TODO: Could check for video track to get actual frame rate
-            let frameRate: Double = 24.0
-            let totalFrames = Int(secondsSinceMidnight * frameRate)
-
-            let formatted = formatTimecode(frames: totalFrames, frameRate: frameRate, dropFrame: false)
-            debugPrint("EmbeddedTimecodeService: BWF timecode = \(formatted) (\(totalFrames) frames at \(frameRate) fps)")
+            let formatted = formatTimecode(frames: displayFrames, frameRate: displayRate, dropFrame: false)
+            debugPrint("EmbeddedTimecodeService: BWF timecode = \(formatted) (\(secondsSinceMidnight) s)")
 
             return EmbeddedTimecodeResult(
-                timecodeFrames: totalFrames,
+                timecodeFrames: displayFrames,
                 formattedTimecode: formatted,
-                source: .xmpMetadata,  // Using xmpMetadata as closest source type
-                frameRate: frameRate,
-                isDropFrame: false
+                source: .bwfTimeReference,
+                frameRate: displayRate,
+                isDropFrame: false,
+                exactSeconds: secondsSinceMidnight
             )
         }
 
-        // Fallback: Try to parse OriginationTime text
-        if let originationTime = String(data: bext[330..<338], encoding: .ascii),
-           originationTime.count == 8 {
-            debugPrint("EmbeddedTimecodeService: BWF OriginationTime = '\(originationTime)'")
-
-            // Parse HH:MM:SS format
-            if let result = parseTimecodeString(originationTime + ":00", source: .xmpMetadata) {
-                return result
-            }
-        }
-
+        // OriginationTime is deliberately not read. It is the wall-clock time the
+        // file was *created* ("14:32:07"), not a position on a timeline, and
+        // placing a stem there put it hours from the picture it belongs to.
         return nil
     }
+
+    /// Frame rate the BWF result is formatted at for display. Placement does not use it.
+    private static let bwfDisplayFrameRate = 24.0
 
     // MARK: - Timecode Parsing Helpers
 

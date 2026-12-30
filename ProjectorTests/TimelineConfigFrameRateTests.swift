@@ -103,4 +103,68 @@ final class TimelineConfigFrameRateTests: XCTestCase {
         XCTAssertEqual(placement, 50)
         XCTAssertEqual(config.timecode(at: placement).stringValue(), "00:59:52:00")
     }
+
+    // MARK: - Timecode at another rate
+
+    private func timecode(_ string: String, at rate: TimecodeFrameRate) throws -> Timecode {
+        try Timecode(.string(string), at: rate)
+    }
+
+    /// The same clock address at another rate is the same place on the timeline.
+    /// 01:00:00:00 at 25 fps in the default 24 fps project was frame 3840.
+    func testTimecodeAt25IsPlacedByClockAddressInA24Project() throws {
+        let config = TimelineConfig.default
+        XCTAssertEqual(config.frame(for: try timecode("01:00:00:00", at: .fps25)), 240)
+    }
+
+    /// Frames are scaled by the ratio of the nominal counts, rounded down.
+    func testFramesAreScaledByTheRatioOfNominalCounts() throws {
+        let config = TimelineConfig.default
+        XCTAssertEqual(config.frame(for: try timecode("00:59:50:25", at: .fps30)), 20)  // 25 * 24 / 30
+        XCTAssertEqual(config.frame(for: try timecode("00:59:50:24", at: .fps25)), 23)  // 24 * 24 / 25, down
+    }
+
+    func testDoublingProjectsKeepTheClockAddress() throws {
+        var config = TimelineConfig.default
+        config.setFrameRate(.fps48)
+        // One hour in is 3600 * 48 frames from 00:00:00:00; the start is at 59:50.
+        XCTAssertEqual(config.frame(for: try timecode("01:00:00:00", at: .fps24)), 10 * 48)
+        XCTAssertEqual(config.frame(for: try timecode("01:00:00:12", at: .fps24)), 10 * 48 + 24)
+
+        config.setFrameRate(.fps60)
+        XCTAssertEqual(config.frame(for: try timecode("01:00:00:00", at: .fps30)), 10 * 60)
+        XCTAssertEqual(config.frame(for: try timecode("01:00:00:15", at: .fps30)), 10 * 60 + 30)
+    }
+
+    /// 23.976 and 24, 29.97 and 30, count the same frames to a second.
+    func testRatesWithTheSameNominalCountKeepTheFrameNumber() throws {
+        var config = TimelineConfig.default
+        config.setFrameRate(.fps23_976)
+        XCTAssertEqual(config.frame(for: try timecode("01:00:00:07", at: .fps24)), 240 + 7)
+
+        config.setFrameRate(.fps30)
+        XCTAssertEqual(config.frame(for: try timecode("01:00:00;07", at: .fps29_97d)), 300 + 7)
+    }
+
+    /// A drop-frame project has no frames 00 and 01 at the top of most minutes.
+    func testResultIsClampedToAValidFrameOnADropFrameTimeline() throws {
+        var config = TimelineConfig.default
+        config.setFrameRate(.fps29_97d)
+        // 01:01:00:00 at 24 fps, the first second of minute 1, names no valid frame at 29.97d.
+        let frame = config.frame(for: try timecode("01:01:00:00", at: .fps24))
+        XCTAssertEqual(config.timecode(at: frame).stringValue(), "01:01:00;02")
+    }
+
+    func testSameRateIsUnchanged() throws {
+        let config = TimelineConfig.default
+        let tc = try timecode("01:00:00:12", at: .fps24)
+        XCTAssertEqual(config.frame(for: tc), tc.frameCount.wholeFrames - config.startTimecode.frameCount.wholeFrames)
+    }
+
+    /// Outside the timeline is still outside, in the right direction.
+    func testOutOfRangeTimecodeStaysNegativeOrPastTheEnd() throws {
+        let config = TimelineConfig.default
+        XCTAssertLessThan(config.frame(for: try timecode("00:10:00:00", at: .fps25)), 0)
+        XCTAssertGreaterThanOrEqual(config.frame(for: try timecode("05:00:00:00", at: .fps25)), config.durationFrames)
+    }
 }

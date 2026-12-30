@@ -15,19 +15,7 @@ extension ContentView {
                     playbackEngine?.scheduleChaseLock(lock)
                 }
                 await midiSyncActor.setMMCCommandHandler { [weak playbackEngine] command in
-                    guard let engine = playbackEngine else { return }
-                    switch command {
-                    case .stop:
-                        engine.stop()
-                    case .play, .deferredPlay:
-                        engine.play()
-                    case .pause:
-                        engine.pause()
-                    case .locate(let timecode):
-                        engine.seekToTimecode(timecode)
-                    case .fastForward, .rewind:
-                        break
-                    }
+                    playbackEngine?.execute(command)
                 }
                 // Configure the decoder before constructing MIDIKit's MTC receiver.
                 // The actor defaults to 30 fps, while new projects default to 24 fps.
@@ -50,42 +38,18 @@ extension ContentView {
                 (previous: pair.current, current: state)
             }
             .sink { [weak playbackEngine] transition in
-                guard let engine = playbackEngine else { return }
-
-                switch transition.current {
-                case .sync:
-                    engine.setMTCSynced(
-                        true,
-                        // Always. Following the DAW is what the app is for -
-                        // this was a toggle, and a slave that ignores its master
-                        // is not a mode worth offering.
-                        controlPlayback: true
-                    )
-                case .freewheeling where transition.previous == .sync:
-                    // Quarter-frames stopped while locked: the DAW has stopped
-                    // or is about to say where it went. Hold picture where
-                    // timecode left it rather than rolling out the dropout.
-                    engine.setMTCSynced(true, controlPlayback: false)
-                    engine.holdForTimecodeDropout()
-                case .preSync, .freewheeling:
-                    // Track incoming timecode while acquiring/freewheeling, but
-                    // do not generate an additional transport transition.
-                    engine.setMTCSynced(true, controlPlayback: false)
-                case .idle, .incompatibleFrameRate:
-                    engine.setMTCSynced(
-                        false,
-                        controlPlayback: true
-                    )
-                }
+                playbackEngine?.receiveMTCState(transition.current, after: transition.previous)
             }
             .store(in: &midiCancellables)
 
-        // Observe MTC timecode changes for position tracking
-        // This handles both:
-        // 1. Continuous MTC sync (quarter frames during playback) - when isMTCSynced is true
-        // 2. MTC Full Frame messages (locate commands) - seek even when not in sync mode
-        // Note: Low throttle (50ms) for responsive locates; syncToMTC uses jump detection
-        // to prevent over-seeking during continuous playback
+        // Observe MTC timecode changes for position tracking.
+        //
+        // Only running timecode is followed, and only while locked - see
+        // `PlaybackEngine.receiveMTCReading`. An MTC Full Frame is a locate and
+        // reaches the engine as an MMC `.locate` command from the actor, so it
+        // is not also read off this stream.
+        // Note: syncToMTC uses jump detection to prevent over-seeking during
+        // continuous playback.
         //
         // `removeDuplicates` is load-bearing, not tidiness. The view model
         // reassigns `mtcTimecode` on every `MIDISyncState` emission, and the
@@ -100,16 +64,7 @@ extension ContentView {
             .removeDuplicates()
             .throttle(for: .milliseconds(50), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak playbackEngine] timecode in
-                guard let engine = playbackEngine else { return }
-
-                if engine.isMTCSynced {
-                    // Continuous sync mode - let video play, just track position
-                    engine.syncToMTC(timecode)
-                } else {
-                    // Not in sync mode - this is likely an MTC Full Frame (locate)
-                    // Seek to the position like an MMC Locate command
-                    engine.seekToTimecode(timecode)
-                }
+                playbackEngine?.receiveMTCReading(timecode)
             }
             .store(in: &midiCancellables)
 
@@ -124,6 +79,15 @@ extension ContentView {
         audioManager.onDeviceChanged = { deviceUID in
             Task { @MainActor in
                 engine.setAudioOutputDevice(deviceUID)
+            }
+        }
+
+        // "System Default" and unplugged devices name nothing the selection
+        // callback can report, so changes to the device list or to which device
+        // is the default are passed on separately.
+        audioManager.onDevicesChanged = {
+            Task { @MainActor in
+                engine.outputDevicesDidChange()
             }
         }
 

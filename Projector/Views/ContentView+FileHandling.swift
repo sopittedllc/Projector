@@ -7,6 +7,10 @@ extension ContentView {
 
     /// Load the video reels after project is opened (and missing files resolved)
     func loadProjectReels() {
+        // Audio tracks 2+ of a video live in the temp folder, which does not
+        // survive. Opening, or relinking a missing video, is when they come back.
+        timelineManager.reextractMissingTracks()
+
         if let firstReel = timelineManager.timeline.sortedVideoReels.first {
             Task {
                 do {
@@ -37,8 +41,10 @@ extension ContentView {
         let reelsToPrewarm = previousTimeline.videoReels
 
         undoManager?.registerUndo(withTarget: timelineManager) { _ in
-            timelineManager.timeline = previousTimeline
-            mediaLibrary.load(items: previousItems)
+            // Keeps files repointed since, and reaches the document's copy of
+            // the library so the next save does not drop what came back.
+            timelineManager.restoreTimeline(previousTimeline)
+            mediaLibrary.restoreItems(previousItems)
             syncTimelineToPlaybackEngine()
             for reel in reelsToPrewarm {
                 thumbnailCache.prewarm(for: reel)
@@ -135,6 +141,16 @@ extension ContentView {
 
     /// Wire up callbacks for the media import coordinator
     func setupMediaImportCoordinatorCallbacks() {
+        // Extracted audio tracks are made after import, and again whenever a
+        // project, relink or undo brings back a clip whose file is gone.
+        let engine = playbackEngine
+        timelineManager.onExtractedTrackReady = { clipId in
+            engine.invalidateAudioClip(id: clipId)
+        }
+        timelineManager.onTrackExtractionFailed = { [self] message in
+            alerts.show(.error(message))
+        }
+
         mediaImportCoordinator.onImportVideo = { [self] url, atFrame in
             await addVideoToTimeline(url: url, atFrame: atFrame)
             reportFilesPlacedWithoutTimecode()

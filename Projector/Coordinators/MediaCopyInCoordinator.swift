@@ -98,7 +98,7 @@ final class MediaCopyInCoordinator: ObservableObject {
     }
 
     /// One file waiting to be copied.
-    private struct Job {
+    struct Job {
         /// The file being brought in.
         let source: URL
         /// The library item to repoint, if the file came from one.
@@ -149,6 +149,11 @@ final class MediaCopyInCoordinator: ObservableObject {
     }
 
     // MARK: - Callbacks
+
+    /// Runs after a copy has been written and before the coordinator decides what
+    /// to do with it. Lets a test make the project move or another item attach at
+    /// exactly the moment that race exists; nothing in the app sets it.
+    var afterCopyHook: (() async -> Void)?
 
     /// Called once per batch with the files that could not be copied.
     var onFailures: (([MediaCopyFailure]) -> Void)?
@@ -404,6 +409,7 @@ final class MediaCopyInCoordinator: ObservableObject {
 
         do {
             let copyURL = try await copier.copyIn(job.source, projectURL: projectURL)
+            await afterCopyHook?()
             // The user moved on to another project while this was copying.
             guard started == generation else {
                 discardLanded(copyURL, of: job)
@@ -413,11 +419,14 @@ final class MediaCopyInCoordinator: ObservableObject {
             // old one and nothing refers to it: drop it and copy again into the new.
             guard projectDocument.fileURL == projectURL else {
                 discardLanded(copyURL, of: job)
+                // Read before it is cleared: `attach` merges later drops of the
+                // same file into `inFlight`, not into the `job` this call was
+                // handed, so only `inFlight` knows every item waiting on the copy.
+                let latest = Self.jobToRetry(captured: job, inFlight: inFlight)
                 inFlight = nil
                 batchFilesDone += 1
                 batchBytesDone += job.bytes
                 currentFileBytes = 0
-                let latest = inFlight ?? job
                 add(source: job.source, itemID: latest.itemID, extraItemIDs: latest.extraItemIDs)
                 return
             }
@@ -432,6 +441,17 @@ final class MediaCopyInCoordinator: ObservableObject {
             if let copyError = error as? MediaCopyError, copyError == .cancelled { return }
             record(failure: job, reason: error.localizedDescription)
         }
+    }
+
+    /// The job to queue again after a copy landed in a folder the project has left.
+    ///
+    /// - Parameters:
+    ///   - captured: The job as it was when the copy began.
+    ///   - inFlight: The coordinator's current record of that job, which has
+    ///     every item attached since.
+    /// - Returns: The in-flight record when there is one, otherwise the captured job.
+    static func jobToRetry(captured: Job, inFlight: Job?) -> Job {
+        inFlight ?? captured
     }
 
     /// Removes a copy nothing will refer to.

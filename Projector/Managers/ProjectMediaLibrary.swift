@@ -223,6 +223,10 @@ final class ProjectMediaLibrary: ObservableObject {
     /// Successful security-scope acquisitions owned by their media item.
     private var activeSecurityScopedURLs: [UUID: URL] = [:]
 
+    /// Changes whenever a different project's items replace the library's, so an
+    /// import that was reading a file for the old project can tell.
+    private var loadGeneration = 0
+
     // MARK: - Computed Properties
 
     /// Video items only
@@ -324,6 +328,10 @@ final class ProjectMediaLibrary: ObservableObject {
         if let existing = existingItem(for: url) {
             return existing
         }
+
+        // Another project may be opened while the file is read below. The item
+        // is then the old project's and must not land in the new one.
+        let startedGeneration = loadGeneration
 
         // Start security-scoped access before creating bookmark
         let didStartAccess = url.startAccessingSecurityScopedResource()
@@ -431,6 +439,8 @@ final class ProjectMediaLibrary: ObservableObject {
         )
         item.codecName = codecName
         item.isDecodable = isDecodable
+
+        guard startedGeneration == loadGeneration else { throw CancellationError() }
 
         items.append(item)
         markDirty()
@@ -719,8 +729,30 @@ final class ProjectMediaLibrary: ObservableObject {
             url.stopAccessingSecurityScopedResource()
         }
         activeSecurityScopedURLs.removeAll()
+        loadGeneration += 1
         self.items = items
         hasChanges = false
+    }
+
+    /// Puts back items that were removed, for undo, and tells the document.
+    ///
+    /// ``load(items:)`` is for opening a project: it is not a change, so it
+    /// stays quiet - which left an undone removal in the panel but out of the
+    /// saved copy, dropped again by the next save. Undo is a change.
+    ///
+    /// Items still in the library keep their current entry, so a file that was
+    /// copied into the project or optimized since is not pointed back at the
+    /// old one; only the removed ones return, in their old order.
+    ///
+    /// - Parameter previous: The library as it was before the removal.
+    func restoreItems(_ previous: [MediaItem]) {
+        let current = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var restored = previous.map { current[$0.id] ?? $0 }
+        // Anything added since stays, after what returned.
+        let known = Set(previous.map(\.id))
+        restored += items.filter { !known.contains($0.id) }
+        items = restored
+        markDirty()
     }
 
     /// Exports all items for persistence.

@@ -11,11 +11,18 @@ import Foundation
 /// AVFoundation confines these objects to one extraction queue, but its legacy
 /// declarations do not express that ownership to Swift's sendability checker.
 private final class AudioExtractionPipeline: @unchecked Sendable {
+    let reader: AVAssetReader
     let readerOutput: AVAssetReaderTrackOutput
     let writer: AVAssetWriter
     let writerInput: AVAssetWriterInput
 
-    init(readerOutput: AVAssetReaderTrackOutput, writer: AVAssetWriter, writerInput: AVAssetWriterInput) {
+    init(
+        reader: AVAssetReader,
+        readerOutput: AVAssetReaderTrackOutput,
+        writer: AVAssetWriter,
+        writerInput: AVAssetWriterInput
+    ) {
+        self.reader = reader
         self.readerOutput = readerOutput
         self.writer = writer
         self.writerInput = writerInput
@@ -151,19 +158,65 @@ enum AudioTrackExtractor {
 
         writer.startSession(atSourceTime: .zero)
         let pipeline = AudioExtractionPipeline(
+            reader: reader,
             readerOutput: readerOutput,
             writer: writer,
             writerInput: writerInput
         )
 
-        // Copy samples in a detached task to avoid blocking
+        // Anything short of a fully completed reader AND writer leaves a file
+        // that looks like audio and ends early. It must never be left where
+        // playback would find it, so every failure removes it.
+        do {
+            try await copySamples(through: pipeline)
+        } catch {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw error
+        }
+
+        debugPrint("AudioTrackExtractor: extracted track \(trackIndex) from \(sourceURL.lastPathComponent) -> \(outputURL.lastPathComponent)")
+        return outputURL
+    }
+
+    /// Whether a URL is a file this extractor wrote, and so is the app's to delete.
+    ///
+    /// A clip's `extractedAudioURL` is read back from a saved project, so it is
+    /// not trustworthy as a delete target on its own. Only a `multitrack-*.caf`
+    /// sitting directly in the app's temporary directory qualifies; nothing a
+    /// user owns can match.
+    ///
+    /// - Parameter url: The URL a clip names as its extracted audio.
+    /// - Returns: `true` if the extractor could have created it.
+    static func isManagedExtractedFile(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        guard name.hasPrefix("multitrack-"), url.pathExtension == "caf" else { return false }
+        let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+        let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        return folder == temp
+    }
+
+    /// Copies every sample from the reader to the writer and finishes the file.
+    ///
+    /// `copyNextSampleBuffer()` returns `nil` both at the end of the track and
+    /// when the reader has failed, so the reader's status decides which it was.
+    /// Treating both as "done" is how a truncated extraction used to be
+    /// accepted as a complete one.
+    ///
+    /// - Throws: ``ExtractionError/readerFailed(_:)`` or
+    ///   ``ExtractionError/writerFailed(_:)`` unless both finished completely.
+    private static func copySamples(through pipeline: AudioExtractionPipeline) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            writerInput.requestMediaDataWhenReady(on: DispatchQueue(label: "com.projector.audioExtraction")) {
+            pipeline.writerInput.requestMediaDataWhenReady(on: DispatchQueue(label: "com.projector.audioExtraction")) {
                 while pipeline.writerInput.isReadyForMoreMediaData {
-                    if let sampleBuffer = pipeline.readerOutput.copyNextSampleBuffer() {
-                        pipeline.writerInput.append(sampleBuffer)
-                    } else {
-                        // Done reading
+                    guard let sampleBuffer = pipeline.readerOutput.copyNextSampleBuffer() else {
+                        // End of samples, or a failed read.
+                        guard pipeline.reader.status == .completed else {
+                            let error = pipeline.reader.error
+                            pipeline.writerInput.markAsFinished()
+                            pipeline.writer.cancelWriting()
+                            continuation.resume(throwing: ExtractionError.readerFailed(error))
+                            return
+                        }
                         pipeline.writerInput.markAsFinished()
                         pipeline.writer.finishWriting {
                             if pipeline.writer.status == .completed {
@@ -174,12 +227,18 @@ enum AudioTrackExtractor {
                         }
                         return
                     }
+
+                    guard pipeline.writerInput.append(sampleBuffer) else {
+                        let error = pipeline.writer.error
+                        pipeline.reader.cancelReading()
+                        pipeline.writerInput.markAsFinished()
+                        pipeline.writer.cancelWriting()
+                        continuation.resume(throwing: ExtractionError.writerFailed(error))
+                        return
+                    }
                 }
             }
         }
-
-        debugPrint("AudioTrackExtractor: extracted track \(trackIndex) from \(sourceURL.lastPathComponent) -> \(outputURL.lastPathComponent)")
-        return outputURL
     }
 
     /// Delete extracted files for a specific clip.

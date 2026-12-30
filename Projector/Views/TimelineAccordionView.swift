@@ -331,7 +331,8 @@ struct TimelineAccordionView: View {
             onSettingsPressed: onSettingsPressed,
             showHeader: false,
             zoomLevel: $timelineViewModel.zoomLevel,
-            zoomToFitContentRequest: timelineViewModel.zoomToFitContentRequest
+            zoomToFitContentRequest: timelineViewModel.zoomToFitContentRequest,
+            zoomToFitReelRequest: timelineViewModel.zoomToFitReelRequest
         )
     }
 }
@@ -659,7 +660,7 @@ struct TimelineTimecodeControls: View {
         case .applied:
             if timelineManager.timeline != previousTimeline {
                 undoManager?.registerUndo(withTarget: timelineManager) { manager in
-                    manager.timeline = previousTimeline
+                    manager.restoreTimeline(previousTimeline)
                 }
                 undoManager?.setActionName("Set Start Timecode")
             }

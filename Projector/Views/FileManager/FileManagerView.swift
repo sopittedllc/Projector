@@ -263,6 +263,16 @@ struct FileManagerView: View {
                 selectedItemIds.removeAll()
             }
         }
+        // Edit > Delete (and the Delete key, which the menu item owns) reaches
+        // the panel by notification, answered only while the panel has focus -
+        // the timeline answers the same notification only while it has focus.
+        // `onDeleteCommand` above stays for any route that reaches it directly;
+        // both end in the same idempotent request.
+        .onReceive(NotificationCenter.default.publisher(for: .editDelete)) { _ in
+            if isMediaListFocused {
+                requestDeleteSelectedItems()
+            }
+        }
         .alert("Remove Media Item", isPresented: $showDeleteAlert) {
             Button("Remove", role: .destructive) {
                 confirmDeleteSelectedItems()

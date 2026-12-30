@@ -143,6 +143,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// How long to wait for the replacement instance to start before quitting anyway.
     private static let relaunchHandoffTimeout: TimeInterval = 10
 
+    #if DEBUG
+    /// Whether this process is only hosting unit tests.
+    ///
+    /// UI tests launch the app from outside and do not set this, so they still
+    /// get a normal, visible app.
+    private static let isHostingUnitTests =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
+    /// Watches for windows appearing while hosting unit tests.
+    private var testWindowObserver: NSObjectProtocol?
+
+    /// Keeps a unit-test launch out of the way of whoever is using the Mac.
+    ///
+    /// The tests run inside the app, and every run used to bring the main window
+    /// to the front over the user's work. Without a Dock presence the app never
+    /// takes focus, and its main window is made invisible as soon as it exists.
+    /// Windows a test creates itself are left alone.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard Self.isHostingUnitTests else { return }
+        NSApp.setActivationPolicy(.accessory)
+        testWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didUpdateNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                for window in NSApp.windows
+                where window.identifier?.rawValue.hasPrefix("main") == true && window.alphaValue > 0 {
+                    window.alphaValue = 0
+                    window.ignoresMouseEvents = true
+                    window.orderBack(nil)
+                }
+            }
+        }
+    }
+    #endif
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         debugPrint("AppDelegate: applicationDidFinishLaunching")
 
@@ -231,6 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func requestInitialActivation() {
+        #if DEBUG
+        if Self.isHostingUnitTests { return }
+        #endif
         activationAttempt = 0
         attemptActivation()
     }
@@ -408,47 +446,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         editMenu.addItem(NSMenuItem.separator())
 
-        // Cut - uses NSResponder chain so TextField gets it when focused
+        // Cut, Copy, Paste, Delete and Select All target the app delegate, which
+        // decides where each goes (see `EditCommandRouter`). Left to the
+        // responder chain they reached a text field and nothing else, so Delete
+        // and Select All did nothing on the timeline and the media panel.
         let cutItem = NSMenuItem(
             title: "Cut",
-            action: #selector(NSText.cut(_:)),
+            action: #selector(editCut(_:)),
             keyEquivalent: "x"
         )
+        cutItem.target = self
+        cutItem.isEnabled = true
         editMenu.addItem(cutItem)
 
-        // Copy - uses NSResponder chain
         let copyItem = NSMenuItem(
             title: "Copy",
-            action: #selector(NSText.copy(_:)),
+            action: #selector(editCopy(_:)),
             keyEquivalent: "c"
         )
+        copyItem.target = self
+        copyItem.isEnabled = true
         editMenu.addItem(copyItem)
 
-        // Paste - uses NSResponder chain
         let pasteItem = NSMenuItem(
             title: "Paste",
-            action: #selector(NSText.paste(_:)),
+            action: #selector(editPaste(_:)),
             keyEquivalent: "v"
         )
+        pasteItem.target = self
+        pasteItem.isEnabled = true
         editMenu.addItem(pasteItem)
 
-        // Delete - uses NSResponder chain
         let deleteItem = NSMenuItem(
             title: "Delete",
-            action: #selector(NSText.delete(_:)),
+            action: #selector(editDelete(_:)),
             keyEquivalent: "\u{8}" // Backspace
         )
         deleteItem.keyEquivalentModifierMask = []
+        deleteItem.target = self
+        deleteItem.isEnabled = true
         editMenu.addItem(deleteItem)
 
         editMenu.addItem(NSMenuItem.separator())
 
-        // Select All - uses NSResponder chain
         let selectAllItem = NSMenuItem(
             title: "Select All",
-            action: #selector(NSText.selectAll(_:)),
+            action: #selector(editSelectAll(_:)),
             keyEquivalent: "a"
         )
+        selectAllItem.target = self
+        selectAllItem.isEnabled = true
         editMenu.addItem(selectAllItem)
 
         // Deselect All
@@ -712,11 +759,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         switch response {
         case .alertFirstButtonReturn: // Save
-            NotificationCenter.default.post(name: .saveProject, object: nil)
-            // Give a moment for save to complete
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                NSApp.terminate(nil)
-            }
+            // Quit only once a save has actually succeeded. An untitled project
+            // has to go through the Save sheet first, and cancelling that sheet
+            // (or a failed write) must leave the app open with the work in it.
+            // Termination is refused now and asked for again from the answer.
+            saveAndContinue { NSApp.terminate(nil) }
             return .terminateCancel
 
         case .alertSecondButtonReturn: // Don't Save
@@ -805,11 +852,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         switch response {
         case .alertFirstButtonReturn: // Save
-            NotificationCenter.default.post(name: .saveProject, object: nil)
-            // Give a moment for save to complete, then close
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                sender.close()
-            }
+            // Close only once a save has actually succeeded - see
+            // `applicationShouldTerminate`.
+            saveAndContinue { sender.close() }
             return false
 
         case .alertSecondButtonReturn: // Don't Save
@@ -821,6 +866,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         default:
             return false
         }
+    }
+
+    /// Saves the project and runs `afterSave` only if the project was saved.
+    ///
+    /// See ``SaveRequest/post(then:)``.
+    private func saveAndContinue(_ afterSave: @escaping () -> Void) {
+        SaveRequest.post(then: afterSave)
     }
 
     // MARK: - Open File from Finder/Dock
@@ -883,7 +935,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func saveProject(_ sender: Any?) {
         debugPrint("saveProject called, posting notification")
-        NSSound.beep() // Audio feedback
         NotificationCenter.default.post(name: .saveProject, object: nil)
     }
 
@@ -989,44 +1040,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // MARK: - Edit Actions
 
-    @objc func editUndo(_ sender: Any?) {
-        debugPrint("editUndo called")
-        NotificationCenter.default.post(name: .editUndo, object: nil)
-    }
+    @objc func editUndo(_ sender: Any?) { perform(.undo) }
+    @objc func editRedo(_ sender: Any?) { perform(.redo) }
+    @objc func editCut(_ sender: Any?) { perform(.cut) }
+    @objc func editCopy(_ sender: Any?) { perform(.copy) }
+    @objc func editPaste(_ sender: Any?) { perform(.paste) }
+    @objc func editDelete(_ sender: Any?) { perform(.delete) }
+    @objc func editSelectAll(_ sender: Any?) { perform(.selectAll) }
+    @objc func editDeselectAll(_ sender: Any?) { perform(.deselectAll) }
 
-    @objc func editRedo(_ sender: Any?) {
-        debugPrint("editRedo called")
-        NotificationCenter.default.post(name: .editRedo, object: nil)
-    }
-
-    @objc func editCut(_ sender: Any?) {
-        debugPrint("editCut called")
-        NotificationCenter.default.post(name: .editCut, object: nil)
-    }
-
-    @objc func editCopy(_ sender: Any?) {
-        debugPrint("editCopy called")
-        NotificationCenter.default.post(name: .editCopy, object: nil)
-    }
-
-    @objc func editPaste(_ sender: Any?) {
-        debugPrint("editPaste called")
-        NotificationCenter.default.post(name: .editPaste, object: nil)
-    }
-
-    @objc func editDelete(_ sender: Any?) {
-        debugPrint("editDelete called")
-        NotificationCenter.default.post(name: .editDelete, object: nil)
-    }
-
-    @objc func editSelectAll(_ sender: Any?) {
-        debugPrint("editSelectAll called")
-        NotificationCenter.default.post(name: .editSelectAll, object: nil)
-    }
-
-    @objc func editDeselectAll(_ sender: Any?) {
-        debugPrint("editDeselectAll called")
-        NotificationCenter.default.post(name: .editDeselectAll, object: nil)
+    /// Carries out an Edit menu command where `EditCommandRouter` says it goes.
+    private func perform(_ command: EditCommand) {
+        debugPrint("edit command: \(command)")
+        let responder = NSApp.keyWindow?.firstResponder
+        let route = EditCommandRouter.route(
+            command,
+            isEditingText: TextEditingFocus.isEditing(responder)
+                || TextEditingFocus.ownsEditCommands(responder, in: NSApp.keyWindow, modal: NSApp.modalWindow),
+            fromKeyboard: NSApp.currentEvent?.type == .keyDown,
+            isPlayerWindowKey: NSApp.keyWindow is PlayerVideoWindow
+        )
+        switch route {
+        case .textUndo:
+            (responder as? NSTextView)?.undoManager?.undo()
+        case .textRedo:
+            (responder as? NSTextView)?.undoManager?.redo()
+        case .textAction(let selector):
+            NSApp.sendAction(selector, to: nil, from: self)
+        case .notify(let name):
+            NotificationCenter.default.post(name: name, object: nil)
+        case .nothing:
+            break
+        }
     }
 
     // MARK: - View Actions
@@ -1076,6 +1121,127 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 }
 
+// MARK: - Save Request
+
+/// A request to save the project whose outcome the requester waits for.
+///
+/// The answer is given once: a Save sheet can report success and then be
+/// dismissed, and the dismissal must not read as a cancel.
+final class SaveRequest {
+    private var completion: ((Bool) -> Void)?
+
+    /// - Parameter completion: Called once, on the thread that answers, with
+    ///   whether the project ended up saved.
+    init(completion: @escaping (Bool) -> Void) {
+        self.completion = completion
+    }
+
+    /// Whether nobody has answered yet.
+    var isPending: Bool { completion != nil }
+
+    /// Asks the interface to save the project, and runs `afterSave` only if it was saved.
+    ///
+    /// Posts a bare request rather than guessing: an untitled project is saved
+    /// through a sheet the user can cancel, so the answer arrives later, from the
+    /// view that owns the sheet. Nothing waits a fixed time for it. If nothing
+    /// is listening the request never completes, which leaves the app open -
+    /// the safe outcome for quit and close.
+    ///
+    /// - Parameter afterSave: Runs once, on the answering thread (the main
+    ///   thread in the app), after the save succeeded.
+    static func post(then afterSave: @escaping () -> Void) {
+        let request = SaveRequest { saved in
+            guard saved else { return }
+            // The document says so too, but only on the next view update, and
+            // quitting or closing must not find the old value and ask again.
+            AppDelegate.hasUnsavedChanges = false
+            afterSave()
+        }
+        NotificationCenter.default.post(name: .projectorSaveRequested, object: request)
+    }
+
+    /// Answers the request. Later answers are ignored.
+    func finish(saved: Bool) {
+        guard let completion else { return }
+        self.completion = nil
+        completion(saved)
+    }
+}
+
+// MARK: - Edit Menu Routing
+
+/// The commands of the Edit menu.
+enum EditCommand: CaseIterable {
+    case undo, redo, cut, copy, paste, delete, selectAll, deselectAll
+}
+
+/// Where an Edit command goes.
+enum EditCommandRoute: Equatable {
+    /// Undo what was typed in the field being edited.
+    case textUndo
+    /// Redo what was typed in the field being edited.
+    case textRedo
+    /// Send this action to the text being edited.
+    case textAction(Selector)
+    /// Post this notification for the timeline and media panel to answer.
+    case notify(Notification.Name)
+    /// Nothing applies.
+    case nothing
+}
+
+/// Decides where an Edit command goes, so a text field is never overruled.
+///
+/// While a field is being edited every command is the field's: Cmd-Z must undo
+/// typing, not the last thing done to the timeline. Otherwise the command is
+/// posted for the timeline and media panel, each of which acts only if it has
+/// focus - so exactly one of them answers.
+///
+/// Cut, Copy and Paste act on text only. The timeline has no clipboard that
+/// could give back what Cut removed - trim, track and split channel included.
+enum EditCommandRouter {
+
+    /// - Parameters:
+    ///   - command: The menu command.
+    ///   - isEditingText: Whether a text field is being edited right now.
+    ///   - fromKeyboard: Whether the Delete key (rather than the menu item) was
+    ///     pressed. The key means "delete backwards" in a field; the menu item
+    ///     deletes the selection.
+    ///   - isPlayerWindowKey: Whether the separate player window is in front.
+    ///     The timeline still believes it has focus then, so a command about
+    ///     its selection would change something behind the window being used.
+    ///     Undo and Redo are about the project and still apply.
+    static func route(
+        _ command: EditCommand,
+        isEditingText: Bool,
+        fromKeyboard: Bool,
+        isPlayerWindowKey: Bool = false
+    ) -> EditCommandRoute {
+        if isEditingText {
+            switch command {
+            case .undo:        return .textUndo
+            case .redo:        return .textRedo
+            case .cut:         return .textAction(#selector(NSText.cut(_:)))
+            case .copy:        return .textAction(#selector(NSText.copy(_:)))
+            case .paste:       return .textAction(#selector(NSText.paste(_:)))
+            case .delete:
+                return .textAction(fromKeyboard
+                    ? #selector(NSResponder.deleteBackward(_:))
+                    : #selector(NSText.delete(_:)))
+            case .selectAll:   return .textAction(#selector(NSText.selectAll(_:)))
+            case .deselectAll: return .nothing
+            }
+        }
+        switch command {
+        case .undo:        return .notify(.editUndo)
+        case .redo:        return .notify(.editRedo)
+        case .cut, .copy, .paste: return .nothing
+        case .delete:      return isPlayerWindowKey ? .nothing : .notify(.editDelete)
+        case .selectAll:   return isPlayerWindowKey ? .nothing : .notify(.editSelectAll)
+        case .deselectAll: return isPlayerWindowKey ? .nothing : .notify(.editDeselectAll)
+        }
+    }
+}
+
 // MARK: - Notifications
 
 extension Notification.Name {
@@ -1085,6 +1251,12 @@ extension Notification.Name {
     static let newProject = Notification.Name("newProject")
     static let videoFileSelected = Notification.Name("videoFileSelected")
     static let saveProject = Notification.Name("saveProject")
+
+    /// Asks the interface to save and report back. The object is a ``SaveRequest``.
+    ///
+    /// Posted by quit and close, which must continue only after a save really
+    /// happened - unlike ``saveProject``, which has no answer.
+    static let projectorSaveRequested = Notification.Name("projectorSaveRequested")
 
     /// Posted by Help > Report a Bug. The menu is AppKit and has no path to
     /// `ContentView`'s state, so it asks for the sheet this way.
@@ -1106,9 +1278,6 @@ extension Notification.Name {
     // Edit menu notifications
     static let editUndo = Notification.Name("editUndo")
     static let editRedo = Notification.Name("editRedo")
-    static let editCut = Notification.Name("editCut")
-    static let editCopy = Notification.Name("editCopy")
-    static let editPaste = Notification.Name("editPaste")
     static let editDelete = Notification.Name("editDelete")
     static let editSelectAll = Notification.Name("editSelectAll")
     static let editDeselectAll = Notification.Name("editDeselectAll")
@@ -1120,7 +1289,35 @@ extension Notification.Name {
 // MARK: - NSApplication Swizzling for CMD+S
 
 extension NSApplication {
+
+    /// Key code of the space bar.
+    private static let spaceKeyCode: UInt16 = 49
+
+    /// Hands a plain Space straight to the text being edited, skipping shortcuts.
+    ///
+    /// Space is the transport's shortcut (`keyboardShortcut(.space, modifiers: [])`).
+    /// Shortcuts are tried before the key reaches the focused view, and SwiftUI
+    /// answers this one wherever focus is - measured: with a field editor as the
+    /// first responder the window still reported the key handled and fired the
+    /// button. So typing a space in a name or timecode field started playback and
+    /// the space never arrived. Only unmodified Space is delivered this way:
+    /// Return and Escape have to stay available to a sheet's default and cancel
+    /// buttons.
+    ///
+    /// - Returns: `true` if the event went to the text being edited.
+    @discardableResult
+    func deliverSpaceToTextBeingEdited(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              event.keyCode == Self.spaceKeyCode,
+              event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+              let responder = event.window?.firstResponder,
+              TextEditingFocus.isEditing(responder) else { return false }
+        responder.keyDown(with: event)
+        return true
+    }
+
     @objc func projector_sendEvent(_ event: NSEvent) {
+        if deliverSpaceToTextBeingEdited(event) { return }
         if event.type == .keyDown {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if flags.contains(.command),

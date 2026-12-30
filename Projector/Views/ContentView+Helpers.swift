@@ -159,6 +159,8 @@ extension ContentView {
             topRowShare = restoredShare
         }
 
+        restoreTimelineZoom(state.timelineZoom)
+
         let player = PlayerWindowController.shared
         if let frame = state.playerWindowFrame {
             player.restoreFrame(frame.cgRect)
@@ -166,6 +168,27 @@ extension ContentView {
         player.setPinnedToFront(state.playerWindowPinned)
         if state.playerWindowVisible {
             player.show()
+        }
+    }
+
+    /// Put the timeline back at the project's saved zoom, or frame one reel if
+    /// it has none.
+    ///
+    /// Deferred a turn: opening a project also changes the timeline's
+    /// duration, and the accordion answers growth by zooming out to the whole
+    /// timeline. Applied in the same update, the saved zoom could land first
+    /// and be overwritten.
+    private func restoreTimelineZoom(_ savedZoom: Double?) {
+        let viewModel = timelineViewModel
+        DispatchQueue.main.async {
+            if let savedZoom {
+                let zoom = min(max(CGFloat(savedZoom), viewModel.minZoom), viewModel.maxZoom)
+                if viewModel.zoomLevel != zoom {
+                    viewModel.zoomLevel = zoom
+                }
+            } else {
+                viewModel.requestZoomToFitReel()
+            }
         }
     }
 
@@ -239,14 +262,19 @@ extension ContentView {
 
         switch response {
         case .alertFirstButtonReturn: // Save
-            if persistenceService.saveProject() {
-                resetToNewProject()
+            if projectDocument.fileURL != nil {
+                // An existing project saves in place. If that fails the error has
+                // already been shown, and the project must stay exactly as it is -
+                // not fall through to Save As, and certainly not be reset.
+                if persistenceService.saveProject() {
+                    resetToNewProject()
+                }
             } else {
-                // No file URL, show Save As then reset
+                // Untitled: Save As first, and reset only once the file is written.
                 let service = persistenceService
                 alerts.show(.saveProject(content: AnyView(
                     SaveProjectSheet(onSave: { url in
-                        service.handleProjectSave(to: url)
+                        guard service.handleProjectSave(to: url) else { return }
                         self.resetToNewProject()
                     }, initialDirectoryURL: timelineManager.timeline.videoReels.first?.sourceURL.deletingLastPathComponent())
                 )))
@@ -277,6 +305,10 @@ extension ContentView {
         timelineManager.replaceProjectTimeline(projectDocument.timeline)
         timelineManager.currentFrame = 0
         timelineManager.markClean()
+        // Installing the empty timeline went through the change hook, which
+        // forwards it to the document and marks it dirty. Nothing was edited:
+        // a fresh project must not open showing unsaved changes.
+        projectDocument.markClean()
 
         // Clear the media library
         mediaLibrary.load(items: [])

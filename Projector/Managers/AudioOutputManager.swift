@@ -132,9 +132,19 @@ final class AudioOutputManager: ObservableObject {
     /// Called when the selected device changes
     var onDeviceChanged: ((String?) -> Void)?
 
+    /// Called when the set of devices, or which one is the system default,
+    /// changes - whatever the selection.
+    ///
+    /// A selection of "System Default" names no device, so `onDeviceChanged`
+    /// never fires for it however the default moves; and a chosen device that is
+    /// unplugged, or plugged back in, keeps the same UID. The listener of this
+    /// callback re-resolves what the selection means.
+    var onDevicesChanged: (() -> Void)?
+
     // MARK: - Private Properties
 
     private nonisolated(unsafe) var deviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private nonisolated(unsafe) var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private nonisolated(unsafe) var listenerQueue = DispatchQueue(label: "com.projector.audiodevicelistener")
     private let settings = AppSettings.shared
 
@@ -189,42 +199,68 @@ final class AudioOutputManager: ObservableObject {
     }
 
     private func removeDeviceChangeListener() {
-        guard let listenerBlock = deviceListenerBlock else { return }
-        deviceListenerBlock = nil
-
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        AudioObjectRemovePropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &propertyAddress,
-            listenerQueue,
-            listenerBlock
-        )
+        if let listenerBlock = deviceListenerBlock {
+            deviceListenerBlock = nil
+            var propertyAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &propertyAddress,
+                listenerQueue,
+                listenerBlock
+            )
+        }
+        if let defaultBlock = defaultDeviceListenerBlock {
+            defaultDeviceListenerBlock = nil
+            var propertyAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &propertyAddress,
+                listenerQueue,
+                defaultBlock
+            )
+        }
     }
 
     deinit {
         // Capture values directly to avoid actor isolation issues
         let listener = deviceListenerBlock
+        let defaultListener = defaultDeviceListenerBlock
         let queue = listenerQueue
 
-        guard let listenerBlock = listener else { return }
-
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        AudioObjectRemovePropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &propertyAddress,
-            queue,
-            listenerBlock
-        )
+        if let listenerBlock = listener {
+            var propertyAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &propertyAddress,
+                queue,
+                listenerBlock
+            )
+        }
+        if let defaultBlock = defaultListener {
+            var propertyAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &propertyAddress,
+                queue,
+                defaultBlock
+            )
+        }
     }
 
     // MARK: - Device Enumeration
@@ -315,6 +351,7 @@ final class AudioOutputManager: ObservableObject {
 
         self.availableDevices = devices
         updateSelectedDeviceChannelCount()
+        onDevicesChanged?()
     }
 
     private func hasOutputChannels(deviceID: AudioDeviceID) -> Bool {
@@ -519,6 +556,27 @@ final class AudioOutputManager: ObservableObject {
             listenerQueue,
             deviceListenerBlock!
         )
+
+        // Which device is the default is a separate property from which devices
+        // exist, and changing it - in System Settings, or by a headset
+        // connecting - touches neither the list nor the selection.
+        var defaultAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let defaultListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in
+                self?.refreshDevices()
+            }
+        }
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultAddress,
+            listenerQueue,
+            defaultListener
+        )
+        defaultDeviceListenerBlock = defaultListener
     }
 }
 

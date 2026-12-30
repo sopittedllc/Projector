@@ -178,6 +178,40 @@ final class PlaybackEngine: ObservableObject {
     /// coming in; see `handleTimeUpdate`.
     private var lastMTCArrival: Date = .distantPast
 
+    /// A timeline frame and the host time at which the transport is at it.
+    struct ClockPairing: Equatable {
+        /// A timeline frame, unclamped: may lie before the timeline in a pre-roll.
+        let frame: Int
+        /// `mach_absolute_time` units.
+        let hostTime: UInt64
+    }
+
+    /// The last trustworthy pairing of a timeline frame with host time.
+    ///
+    /// The chase lock supplies one - when the receiver predicts the transport
+    /// reaches a timecode - even when the lock could not be scheduled because
+    /// its reel was not loaded. Anything that has to start *later* than the
+    /// lock, such as a reel that had to load first, projects from it instead of
+    /// starting from wherever it happens to be when it is ready.
+    ///
+    /// Dropped by ``invalidateChasePairing()`` whenever the transport may have
+    /// moved other than by rolling: locate, dropout, stop, a reading that
+    /// disagrees with it, a project unloading.
+    private var chasePairing: ClockPairing?
+
+    /// Whether a chase pairing is held. A test seam.
+    var hasChasePairing: Bool { chasePairing != nil }
+
+    /// The frame and time of the latest tick of the gap clock.
+    private var gapPairing: ClockPairing?
+
+    /// The reel an MTC-driven load is in flight for.
+    private var mtcLoadingReelId: UUID?
+
+    /// How many reel loads MTC has started. A test seam: a reading arrives
+    /// every 50ms and must not start one each while the first is in flight.
+    private(set) var mtcReelLoadsStarted = 0
+
     /// Whether the decoder has been primed for an imminent `play()`.
     ///
     /// Cleared wherever the position changes, because a seek discards what
@@ -194,6 +228,26 @@ final class PlaybackEngine: ObservableObject {
     /// A predicted lock has armed both media clocks and `.sync` must not start
     /// them a second time.
     private var hasScheduledChaseLock = false
+
+    /// A reel's first frame held on screen while the transport pre-rolls into it.
+    ///
+    /// A DAW starts timecode ahead of where it was parked - a second, here -
+    /// so pressing play at the head of picture puts timecode *before* the first
+    /// reel. That used to read as a gap: the viewer went black, the chase lock
+    /// found no reel to schedule, and picture was started late by a seek once
+    /// timecode reached it. Now the reel the transport is rolling into stays on
+    /// its first frame and is scheduled to start there. See
+    /// ``prerollReel(before:)``.
+    private var prerollHold: PrerollHold?
+
+    /// Identifies the pending scheduled start of a pre-rolled reel.
+    ///
+    /// Separate from ``prerollHold`` because the hold ends when timecode
+    /// reaches the reel, which can be just before the start is issued; the
+    /// start must still happen then. Anything that stops or moves the
+    /// transport clears this, and a start whose token no longer matches is
+    /// dropped.
+    private var prerollStartToken: UUID?
 
     /// The single roll decision used by both picture and audio.
     var shouldMediaRoll: Bool {
@@ -326,6 +380,60 @@ final class PlaybackEngine: ObservableObject {
     /// project's, not to tolerate real movement.
     private static let mtcBackwardLocateFrames = 2
 
+    /// The longest pre-roll treated as leading into the reel after it.
+    ///
+    /// DAW pre-roll settings run to a few seconds. Timecode further than this
+    /// ahead of a reel is the transport sitting in a gap, which shows black.
+    private static let maxPrerollSeconds: Double = 10
+
+    /// How long before a pre-rolled reel's start the start is issued.
+    ///
+    /// The start itself is timed by `setRate(_:time:atHostTime:)`, so this only
+    /// has to land comfortably ahead of it on a busy main thread. Issuing it
+    /// a whole pre-roll early would instead have the player run *from* an
+    /// earlier item time to arrive on schedule, which shows the frames before
+    /// the reel's in-point.
+    private static let prerollStartLeadSeconds: Double = 0.25
+
+    /// How many frames past a reading the chase pairing may disagree with it
+    /// before the pairing is dropped.
+    ///
+    /// A reading is a whole timecode assembled every two frames and published
+    /// through a 50ms throttle, so it is itself up to about three frames behind
+    /// the transport. A pairing further out than this is not that jitter: the
+    /// transport has been located, or its clock has drifted from ours.
+    private static let chasePairingAgreementFrames = 5.0
+
+    /// How many frames ahead of now a projected picture start is aimed.
+    ///
+    /// `setRate(_:time:atHostTime:)` with a host time in the future starts the
+    /// timebase immediately at the position the transport is at *now*, so this
+    /// is not a delay: it only keeps the named host time from being in the past
+    /// by the time the call lands.
+    private static let projectedStartLeadFrames = 2.0
+
+    /// How long a freshly loaded reel is given to become ready to play.
+    private static let itemReadyTimeout: TimeInterval = 2.0
+
+    /// How often a loading item is checked for being ready.
+    private static let itemReadyPollNanoseconds: UInt64 = 5_000_000
+
+    /// How far ahead of the playhead clips are loaded and given their start.
+    ///
+    /// Longer than the 30 frames between audio syncs, so every clip is seen by
+    /// at least one sync with time to spare to load it - a load takes tens to
+    /// hundreds of milliseconds - before its start comes.
+    private static let audioLookAheadSeconds = 3.0
+
+    /// The least lead, in milliseconds, worth scheduling a clip's start with.
+    ///
+    /// Closer than this the start would be in the past by the time it reached
+    /// the render thread, and the clip is started from the playhead instead.
+    private static let minimumAudioStartLeadMilliseconds = 30.0
+
+    /// Frames between audio syncs while rolling.
+    private static let audioSyncIntervalFrames = 30
+
     /// Meter decay coefficient for smooth falloff
     private let meterDecay: Float = 0.9
 
@@ -371,7 +479,7 @@ final class PlaybackEngine: ObservableObject {
     // MARK: - Private Properties
 
     /// Secondary video player for preloading next reel
-    private var preloadPlayer: AVPlayer?
+    private(set) var preloadPlayer: AVPlayer?
 
     /// Asset cache for loaded video files
     private var assetCache: [UUID: AVAsset] = [:]
@@ -454,8 +562,14 @@ final class PlaybackEngine: ObservableObject {
     /// Cached output format
     private var audioOutputFormat: AVAudioFormat?
 
-    /// Clips currently being loaded (to prevent duplicate load attempts)
-    private var loadingClipIds: Set<UUID> = []
+    /// Clips currently being loaded, each with the token of the load that owns it.
+    ///
+    /// A token rather than a flag so a load that was superseded - the clip
+    /// invalidated while it ran - can tell, when it finishes, that it is no
+    /// longer the one wanted. As a flag, the second load cleared it for the
+    /// first as well, and both installed a player: two copies of one clip, the
+    /// extra one reachable from nothing and so never paused.
+    private var audioLoadTokens: [UUID: UUID] = [:]
 
     /// Clips that failed to load with timestamp (for retry cooldown)
     private var failedClipCooldowns: [UUID: Date] = [:]
@@ -561,6 +675,14 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
+    /// A start a clip's player has been scheduled with.
+    struct PendingAudioStart: Equatable {
+        /// Timeline frame the player begins at.
+        let frame: Int
+        /// When it begins, in `mach_absolute_time` units.
+        let hostTime: UInt64
+    }
+
     /// Holds the audio graph and scheduling state for a single clip.
     ///
     /// Every read and mutation occurs through the main-actor-isolated playback
@@ -604,6 +726,25 @@ final class PlaybackEngine: ObservableObject {
         var outputChannelOffset: Int
         var outputChannelCount: Int
         var scheduledSourceTime: Double?
+
+        /// When this player is set to begin, if that instant has not come yet.
+        ///
+        /// `AVAudioPlayerNode.play(at:)` reports `isPlaying` the moment it is
+        /// called, and until the start instant its `playerTime` is *negative*
+        /// - measured, not documented - so nothing about the node says "not
+        /// started yet" except this. The drift check reads a negative player
+        /// time as a clip that is a long way behind and reschedules it from
+        /// the playhead, which throws away the very start it was given.
+        var pendingStart: PendingAudioStart?
+
+        /// Whether the player is waiting for a start it was scheduled with.
+        ///
+        /// Compared against the clock each time rather than cleared by a timer,
+        /// so there is nothing to forget to clear.
+        var isWaitingToStart: Bool {
+            guard let pendingStart else { return false }
+            return DispatchTime.now().rawValue < pendingStart.hostTime
+        }
 
         init(
             clipId: UUID,
@@ -891,6 +1032,7 @@ final class PlaybackEngine: ObservableObject {
         resetSeekState()
         stopGapPlayback()
         stopAllAudioClips()
+        invalidateChasePairing()
         parkOnCurrentFrame()
         scheduleIdleDeviceRelease()
     }
@@ -1176,6 +1318,15 @@ final class PlaybackEngine: ObservableObject {
                 return
             }
 
+            // Timecode has not reached the reel it is pre-rolling into, and no
+            // start was scheduled for it: picture stays on its first frame and
+            // `syncToMTC` starts it when timecode arrives. Playing here would
+            // roll the reel while the transport is still seconds before it.
+            if isHoldingWithoutScheduledStart {
+                syncTrace("lock during an unscheduled pre-roll hold; picture waits for timecode")
+                return
+            }
+
             // Start the picture at the current position.
             //
             // This is deliberately not guarded on "did we just become synced".
@@ -1198,22 +1349,21 @@ final class PlaybackEngine: ObservableObject {
                 activeReel = reel
 
                 if currentPlayer == nil || currentReelId != reel.id {
-                    syncTrace("lock: reel not loaded (player=\(currentPlayer == nil ? "nil" : "set")) -> loadReel + seek")
-                    Task {
-                        do {
-                            try await loadReel(reel)
-                        } catch {
-                            debugPrint("PlaybackEngine.setMTCSynced: Failed to load reel '\(reel.sourceURL.lastPathComponent)': \(error)")
-                        }
-                        seekWithinReel(reel, timelineFrame: currentFrame, resumeAfterSeek: true) {}
-                    }
+                    syncTrace("lock: reel not loaded (player=\(currentPlayer == nil ? "nil" : "set")) -> loadReel + start")
+                    beginMTCReelLoad(reel)
                 } else if currentPlayer?.rate == 0 {
                     // Lock is the transport saying it is rolling, which is the
                     // one thing that outranks a park.
                     isPictureParked = false
                     advancesWhileParked = 0
-                    syncTrace("lock: calling play() at frame \(currentFrame), primed=\(hasPrerolled)")
-                    currentPlayer?.play()
+                    // From the pairing when there is one: whatever time has gone
+                    // since the lock, `play()` would begin that late, for good.
+                    if startPictureProjected(of: reel) {
+                        syncTrace("lock: started picture projected from the chase pairing")
+                    } else {
+                        syncTrace("lock: calling play() at frame \(currentFrame), primed=\(hasPrerolled)")
+                        currentPlayer?.play()
+                    }
                     hasPrerolled = false
                     #if DEBUG
                     tracePlayStart = Date()
@@ -1233,8 +1383,12 @@ final class PlaybackEngine: ObservableObject {
                 stopAllAudioClips()
                 currentPlayer?.pause()
                 hasScheduledChaseLock = false
+                cancelPrerollStart()
+                invalidateChasePairing()
                 settleAtLastMTCPosition(wasSynced: wasSynced)
             } else if isPlaying && (isInGap || isRollingOfflineReel) {
+                cancelPrerollStart()
+                invalidateChasePairing()
                 // Continue manual playback on the internal clock after MTC ends.
                 startGapPlayback()
             }
@@ -1328,7 +1482,21 @@ final class PlaybackEngine: ObservableObject {
         // `preSync` arrives once per lock attempt, so this is not per-frame.
         let tc = lock.timecode.stringValue()
 
-        guard let reel = timeline.videoReel(at: frame) else {
+        // A new lock replaces whatever an earlier one scheduled.
+        cancelPrerollStart()
+
+        // Noted before anything below can decline the lock: a reel that is not
+        // loaded yet still has to be started *on* this timeline when it is.
+        recordChasePairing(frame: frame, hostTime: lock.hostTime)
+
+        let isOutOfRange = frame < 0 || frame >= timeline.config.durationFrames
+        if isOutOfRange || timeline.videoReel(at: frame) == nil,
+           let upcoming = prerollReel(before: frame) {
+            schedulePrerollStart(of: upcoming, lock: lock, lockFrame: frame)
+            return
+        }
+
+        guard !isOutOfRange, let reel = timeline.videoReel(at: frame) else {
             syncTrace("chase lock not schedulable for \(tc): no reel at frame \(frame)")
             let range = timeline.pictureFrameRange.map {
                 "picture runs frames \($0.lowerBound)..<\($0.upperBound)"
@@ -1385,6 +1553,131 @@ final class PlaybackEngine: ObservableObject {
         startActiveAudioClips(atHostTime: lock.hostTime)
     }
 
+    // MARK: - Pre-roll Into a Reel
+
+    /// The loaded reel that timecode at `frame` is pre-rolling into, if any.
+    ///
+    /// Only the reel already in the player qualifies. That is the case this
+    /// exists for - parked on a reel's first frame, the DAW backs up by its
+    /// pre-roll before rolling - and it is the only reel whose first frame is
+    /// on screen to hold. Any other reel loads through the reel switch as
+    /// before.
+    ///
+    /// - Parameter frame: Unclamped timeline frame of the incoming timecode.
+    /// - Returns: The current reel, when `frame` is in no reel and that reel
+    ///   starts no more than ``maxPrerollSeconds`` after it.
+    private func prerollReel(before frame: Int) -> VideoReel? {
+        guard frame < timeline.config.durationFrames,
+              timeline.videoReel(at: frame) == nil,
+              let reelId = currentReelId,
+              currentPlayer != nil,
+              let reel = timeline.sortedVideoReels.first(where: { $0.timelineStartFrame > frame }),
+              reel.id == reelId else { return nil }
+        let maxFrames = Int(Self.maxPrerollSeconds * timeline.config.frameRate.fps)
+        guard reel.timelineStartFrame - frame <= maxFrames else { return nil }
+
+        // A clip sounding in the pre-roll is not a still frame's business: the
+        // hold stops every player and nothing syncs audio until timecode reaches
+        // the reel, so the clip would be silent through the span it covers.
+        // Treated as a gap instead, which keeps audio running.
+        let span = max(frame, 0)..<reel.timelineStartFrame
+        let hasAudioInSpan = timeline.audioLanes.contains { lane in
+            lane.clips.contains { $0.timelineStartFrame < span.upperBound && $0.timelineEndFrame > span.lowerBound }
+        }
+        guard !hasAudioInSpan else { return nil }
+        return reel
+    }
+
+    /// Holds `reel` on its first frame and schedules it to start exactly when
+    /// the transport reaches it.
+    ///
+    /// The lock gives the host time of `lockFrame`; the reel's start is that
+    /// plus the pre-roll's length at the timeline rate. Picture and audio are
+    /// both started against that one host time, as a normal chase lock does.
+    ///
+    /// - Parameters:
+    ///   - reel: The reel being pre-rolled into (from ``prerollReel(before:)``).
+    ///   - lock: The predicted lock.
+    ///   - lockFrame: Unclamped timeline frame of the lock.
+    private func schedulePrerollStart(of reel: VideoReel, lock: MTCChaseLock, lockFrame: Int) {
+        let tc = lock.timecode.stringValue()
+        guard let player = currentPlayer,
+              player.currentItem?.status == .readyToPlay,
+              let itemTime = reel.sourceCMTime(at: reel.timelineStartFrame) else {
+            diagnosticLog(.warning, .midi, "Chase lock at \(tc) not played: reel \(reel.displayName) is not ready to pre-roll into")
+            return
+        }
+
+        let prerollFrames = reel.timelineStartFrame - lockFrame
+        let prerollSeconds = Double(prerollFrames) / timeline.config.frameRate.fps
+        let startHostTime = lock.hostTime + Self.machTicks(seconds: prerollSeconds)
+        syncTrace("CHASE LOCK: \(tc) (frame \(lockFrame)) pre-rolls \(prerollFrames) frames into \(reel.displayName)")
+        diagnosticLog(.info, .midi, "Chase lock at \(tc) pre-rolls \(prerollFrames) frames into reel \(reel.displayName)")
+
+        isPictureParked = false
+        advancesWhileParked = 0
+        isPlaying = true
+        isInGap = false
+        activeReel = reel
+        currentFrame = reel.timelineStartFrame
+        mtcTargetFrame = reel.timelineStartFrame
+        updateCurrentTimecode()
+        prerollHold = PrerollHold(reelId: reel.id, startFrame: reel.timelineStartFrame, lockFrame: lockFrame)
+        hasScheduledChaseLock = true
+
+        // On the first frame and still, until the start below.
+        player.pause()
+        player.seek(to: itemTime, toleranceBefore: .zero, toleranceAfter: .zero)
+        hasPrerolled = false
+
+        let token = UUID()
+        prerollStartToken = token
+        let secondsUntilStart = Self.millisecondsUntil(hostTime: startHostTime) / 1000
+        let delay = max(0, secondsUntilStart - Self.prerollStartLeadSeconds)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            self?.startPrerolledReel(token: token, reelId: reel.id, itemTime: itemTime, hostTime: startHostTime)
+        }
+    }
+
+    /// Issues the scheduled start of a pre-rolled reel, unless something has
+    /// stopped or moved the transport since it was scheduled.
+    private func startPrerolledReel(token: UUID, reelId: UUID, itemTime: CMTime, hostTime: UInt64) {
+        guard prerollStartToken == token else { return }
+        prerollStartToken = nil
+        guard isPlaying, !isPictureParked, currentReelId == reelId, let player = currentPlayer else {
+            syncTrace("pre-roll start dropped: transport no longer rolling into the reel")
+            return
+        }
+        syncTrace("pre-roll start: \(String(format: "%.1f", Self.millisecondsUntil(hostTime: hostTime)))ms ahead")
+        player.setRate(1.0, time: itemTime, atHostTime: CMClockMakeHostTimeFromSystemUnits(hostTime))
+        prerollHold?.hasIssuedStart = true
+        startActiveAudioClips(atHostTime: hostTime)
+    }
+
+    /// Whether picture is held on a reel's first frame with nothing set to start it.
+    private var isHoldingWithoutScheduledStart: Bool {
+        guard let prerollHold else { return false }
+        return prerollStartToken == nil && !prerollHold.hasIssuedStart
+    }
+
+    /// Forgets a pre-roll hold and any start it scheduled.
+    private func cancelPrerollStart() {
+        prerollHold = nil
+        prerollStartToken = nil
+    }
+
+    /// `mach_absolute_time` units in `seconds`.
+    ///
+    /// The inverse of the conversion in ``millisecondsUntil(hostTime:)``: mach
+    /// units are not nanoseconds on Apple silicon.
+    nonisolated static func machTicks(seconds: Double) -> UInt64 {
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let nanoseconds = max(0, seconds) * 1_000_000_000
+        return UInt64(nanoseconds * Double(timebase.denom) / Double(timebase.numer))
+    }
+
     /// Holds picture where timecode left it, on the receiver reporting a dropout.
     ///
     /// Called when the MTC receiver leaves `.sync` for `.freewheeling`, which
@@ -1437,9 +1730,11 @@ final class PlaybackEngine: ObservableObject {
         if isPictureParked, parkedAtFrame == frame {
             return
         }
+        invalidateChasePairing()
         isPictureParked = true
         parkedAtFrame = frame
         parkedAt = Date()
+        cancelPrerollStart()
         advancesWhileParked = 0
 
         if let player = currentPlayer, player.rate != 0 {
@@ -1555,6 +1850,8 @@ final class PlaybackEngine: ObservableObject {
         // Use timeline.config.durationFrames directly (not cached durationFrames)
         // so we always have the current duration, even after timeline extension
         let clampedFrame = max(0, min(frame, timeline.config.durationFrames - 1))
+        cancelPrerollStart()
+        invalidateChasePairing()
         currentFrame = clampedFrame
         updateCurrentTimecode()
 
@@ -1617,6 +1914,118 @@ final class PlaybackEngine: ObservableObject {
         parkPicture(at: frame, reason: "locate")
     }
 
+    // MARK: - Following the MIDI Receiver
+
+    /// What to do with a timecode reading the receiver has published.
+    enum MTCReadingAction: Equatable {
+        /// Track it: it is running timecode this timeline can follow.
+        case follow
+        /// Leave position and picture where they are.
+        case hold
+    }
+
+    /// Decides what a published timecode reading does to the transport.
+    ///
+    /// Only running timecode moves the playhead, and only while the receiver
+    /// is chasing. Everything else is held:
+    ///
+    /// - A reading at a rate this timeline cannot follow - drop-frame against
+    ///   non-drop, say. It used to be read as a locate. The receiver reports
+    ///   that state as "not synced", so every reading, every 50ms, seeked the
+    ///   playhead to wherever the foreign frame count landed - the readout
+    ///   running off the end of the timeline and the picture frozen.
+    /// - A reading while the receiver is not chasing. A Full Frame is a locate
+    ///   and arrives as one: ``MIDISyncActor`` raises it as an MMC `.locate`,
+    ///   which ``execute(_:)`` seeks to. Inferring "this is a locate" from
+    ///   "not synced" instead made every running reading that raced ahead of
+    ///   the state change a seek.
+    ///
+    /// Decided from the reading's own frame rate, not from the receiver's
+    /// state: the two arrive down unordered paths, so a mismatched stream's
+    /// first readings can be published before the state that names the
+    /// mismatch.
+    ///
+    /// - Parameters:
+    ///   - readingRate: Frame rate of the published timecode.
+    ///   - projectRate: Frame rate of this timeline.
+    ///   - isMTCSynced: Whether the engine is following the receiver.
+    /// - Returns: Whether to track the reading or hold.
+    nonisolated static func action(
+        forReadingAt readingRate: TimecodeFrameRate,
+        projectRate: TimecodeFrameRate,
+        isMTCSynced: Bool
+    ) -> MTCReadingAction {
+        guard readingRate.isCompatible(with: projectRate) else { return .hold }
+        return isMTCSynced ? .follow : .hold
+    }
+
+    /// Applies a timecode reading published by the MIDI receiver.
+    ///
+    /// The one place the reading is acted on; see
+    /// ``action(forReadingAt:projectRate:isMTCSynced:)``.
+    ///
+    /// - Parameter timecode: The latest timecode the receiver published.
+    func receiveMTCReading(_ timecode: Timecode) {
+        switch Self.action(
+            forReadingAt: timecode.frameRate,
+            projectRate: timeline.config.frameRate,
+            isMTCSynced: isMTCSynced
+        ) {
+        case .follow:
+            syncToMTC(timecode)
+        case .hold:
+            syncTrace("MTC reading \(timecode.stringValue()) held")
+        }
+    }
+
+    /// Applies a change of the receiver's sync state.
+    ///
+    /// - Parameters:
+    ///   - state: The state the receiver has entered.
+    ///   - previous: The state it left.
+    func receiveMTCState(_ state: MTCSyncState, after previous: MTCSyncState) {
+        switch state {
+        case .sync:
+            // Always. Following the DAW is what the app is for - this was a
+            // toggle, and a slave that ignores its master is not a mode worth
+            // offering.
+            setMTCSynced(true, controlPlayback: true)
+        case .freewheeling where previous == .sync:
+            // Quarter-frames stopped while locked: the DAW has stopped or is
+            // about to say where it went. Hold picture where timecode left it
+            // rather than rolling out the dropout.
+            setMTCSynced(true, controlPlayback: false)
+            holdForTimecodeDropout()
+        case .preSync, .freewheeling:
+            // Track incoming timecode while acquiring/freewheeling, but do not
+            // generate an additional transport transition.
+            setMTCSynced(true, controlPlayback: false)
+        case .idle, .incompatibleFrameRate:
+            setMTCSynced(false, controlPlayback: true)
+        }
+    }
+
+    /// Carries out a transport command the DAW sent over MMC.
+    ///
+    /// - Parameter command: The decoded command.
+    func execute(_ command: MMCCommand) {
+        switch command {
+        case .stop:
+            // Where it stopped, not the timeline head: a DAW's Stop leaves its
+            // own playhead in place, and `stop()` is the user's own Stop that
+            // also rewinds and suppresses MTC auto-play.
+            pause()
+        case .play, .deferredPlay:
+            play()
+        case .pause:
+            pause()
+        case .locate(let timecode):
+            seekToTimecode(timecode)
+        case .fastForward, .rewind:
+            break
+        }
+    }
+
     /// Syncs to an MTC timecode received from external sync.
     ///
     /// MINIMAL approach: Just update timeline position for display purposes.
@@ -1629,6 +2038,19 @@ final class PlaybackEngine: ObservableObject {
         hasReceivedMTC = true
 
         let mtcFrame = timeline.config.frame(for: timecode)
+
+        // A reading the chase pairing does not predict means the transport has
+        // moved some other way than rolling - located, or drifted off our clock
+        // - and every start reckoned from the pairing would be wrong.
+        if let pairing = chasePairing {
+            let predicted = projectedFrame(from: pairing, at: DispatchTime.now().rawValue)
+            if abs(predicted - Double(mtcFrame)) > Self.chasePairingAgreementFrames {
+                syncTrace("chase pairing dropped: predicts \(predicted), reading \(mtcFrame)")
+                let hadWaitingStarts = audioPlayers.values.contains { $0.pendingStart != nil }
+                invalidateChasePairing()
+                if hadWaitingStarts { requestAudioSync() }
+            }
+        }
 
         // Timecode outside the timeline is not on any reel.
         //
@@ -1644,6 +2066,35 @@ final class PlaybackEngine: ObservableObject {
         // unclamped frame, and out of range means a gap.
         let isOutOfRange = mtcFrame < 0 || mtcFrame >= timeline.config.durationFrames
         let targetFrame = max(0, min(mtcFrame, timeline.config.durationFrames - 1))
+
+        // Pre-rolling into a reel whose start is already scheduled.
+        //
+        // Checked ahead of the locate guard: the DAW located to the pre-roll
+        // point, but the clamp above reads every pre-roll frame before the
+        // timeline as frame 0, which that guard would take for a drain and drop.
+        // The real (unclamped) frame is the one that says the transport is
+        // rolling towards the reel.
+        // A hold with no scheduled start is waiting for timecode to arrive, not
+        // for a host time: when it does, the reel has to be started like one
+        // coming out of a gap.
+        let wasHoldingUnscheduled = isHoldingWithoutScheduledStart
+
+        if let hold = prerollHold, prerollStartToken != nil {
+            if mtcFrame < hold.startFrame,
+               mtcFrame >= hold.lockFrame - Self.mtcBackwardLocateFrames {
+                lastMTCArrival = Date()
+                mtcTargetFrame = hold.startFrame
+                return
+            }
+            // Reached the reel, or located somewhere else entirely. Either way
+            // timecode decides from here; the locate it rolled out of is spent.
+            prerollHold = nil
+            if mtcFrame >= hold.startFrame {
+                pendingLocateFrame = nil
+            } else {
+                cancelPrerollStart()
+            }
+        }
 
         // A locate outstanding? Then timecode that disagrees with it is the
         // receiver draining its pre-stop position, not the transport's opinion.
@@ -1702,15 +2153,48 @@ final class PlaybackEngine: ObservableObject {
         // Update MTC target (used by time observer for drift detection)
         mtcTargetFrame = targetFrame
 
+        // The transport moved, so starts reckoned before the move are wrong.
+        // A pairing still held agrees with this reading, and so do its starts.
+        if isDiscontinuousJump, chasePairing == nil {
+            cancelWaitingAudioStarts()
+        }
+
         // Handle gap transitions
         let targetReel = isOutOfRange ? nil : timeline.videoReel(at: targetFrame)
+        if targetReel == nil, let upcoming = prerollReel(before: mtcFrame) {
+            // Pre-roll ahead of the loaded reel: hold its first frame rather than
+            // going black. The chase lock schedules the start; until it does,
+            // picture stays still.
+            if prerollHold?.reelId != upcoming.id {
+                currentPlayer?.pause()
+                stopAllAudioClips()
+            }
+            prerollHold = PrerollHold(
+                reelId: upcoming.id,
+                startFrame: upcoming.timelineStartFrame,
+                lockFrame: prerollHold?.lockFrame ?? mtcFrame,
+                hasIssuedStart: prerollHold?.reelId == upcoming.id && prerollHold?.hasIssuedStart == true
+            )
+            isInGap = false
+            activeReel = nil
+            currentFrame = upcoming.timelineStartFrame
+            mtcTargetFrame = upcoming.timelineStartFrame
+            updateCurrentTimecode()
+            if let onFrameUpdate = onFrameUpdate {
+                Task { await onFrameUpdate(currentFrame) }
+            }
+            return
+        }
+        // Past this point timecode is not holding on a reel's first frame.
+        prerollHold = nil
+
         if targetReel == nil {
             // MTC is in a gap (or outside the timeline altogether)
-            if !isInGap {
+            let isEnteringGap = !isInGap
+            if isEnteringGap {
                 isInGap = true
                 activeReel = nil
                 currentPlayer?.pause()
-                stopAllAudioClips()
             }
             currentFrame = targetFrame
             updateCurrentTimecode()
@@ -1720,9 +2204,18 @@ final class PlaybackEngine: ObservableObject {
                 Task { await onFrameUpdate(currentFrame) }
             }
 
-            // Sync audio even in gaps (will stop clips that shouldn't play, start ones that should)
-            if isDiscontinuousJump {
+            // Audio carries on through a gap. Entering one used to stop every
+            // player, and only a jump synced them again, so a clip that ran past
+            // the end of picture went silent with it and one that began inside
+            // the gap never started. The sync keeps what still covers the
+            // playhead, drops the rest and starts what has come due.
+            //
+            // Nothing else drives audio here: `handleTimeUpdate` needs a reel.
+            let framesSinceLastAudioSync = abs(currentFrame - lastAudioSyncFrame)
+            if isEnteringGap || isDiscontinuousJump || framesSinceLastAudioSync >= Self.audioSyncIntervalFrames
+                || lastAudioSyncFrame < 0 {
                 syncAudioClips()
+                lastAudioSyncFrame = currentFrame
             }
             return
         }
@@ -1739,17 +2232,7 @@ final class PlaybackEngine: ObservableObject {
                 Task { await onFrameUpdate(currentFrame) }
             }
 
-            Task { [weak self] in
-                guard let self else { return }
-                do {
-                    try await self.loadReel(reel)
-                } catch {
-                    debugPrint("PlaybackEngine.handleExternalSeek: Failed to load reel '\(reel.sourceURL.lastPathComponent)': \(error)")
-                }
-                self.seekWithinReel(reel, timelineFrame: targetFrame, resumeAfterSeek: true) { [weak self] in
-                    self?.syncAudioClips()
-                }
-            }
+            beginMTCReelLoad(reel)
             return
         }
 
@@ -1765,7 +2248,7 @@ final class PlaybackEngine: ObservableObject {
         // and nothing moved it since, so without this the reel resumes from a
         // stale frame - the jump test cannot see it, because the gap's clamped
         // target may sit right beside the new one.
-        let isLeavingGap = isInGap
+        let isLeavingGap = isInGap || wasHoldingUnscheduled
         isInGap = false
         activeReel = targetReel
         currentFrame = targetFrame
@@ -1780,6 +2263,90 @@ final class PlaybackEngine: ObservableObject {
             }
         }
         // For continuous MTC (normal playback): video plays naturally, no seeking
+    }
+
+    // MARK: - Loading a Reel Under Timecode
+
+    /// Starts loading the reel timecode has rolled into, unless that is already under way.
+    ///
+    /// Called for every reading while the reel is missing, which is every 50ms:
+    /// each used to start a load of its own, and each seeked to the frame it was
+    /// started with when it finished - all of them stale but the last.
+    ///
+    /// - Parameter reel: The reel the transport is in.
+    private func beginMTCReelLoad(_ reel: VideoReel) {
+        guard mtcLoadingReelId != reel.id else { return }
+        mtcLoadingReelId = reel.id
+        mtcReelLoadsStarted += 1
+        let generation = projectGeneration
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.loadReel(reel)
+            } catch {
+                debugPrint("PlaybackEngine.beginMTCReelLoad: Failed to load reel '\(reel.sourceURL.lastPathComponent)': \(error)")
+            }
+            if self.mtcLoadingReelId == reel.id { self.mtcLoadingReelId = nil }
+            guard generation == self.projectGeneration else { return }
+            await self.startLoadedReelUnderMTC(reel, generation: generation)
+        }
+    }
+
+    /// Puts a reel that has just loaded where timecode is, and starts it if the
+    /// transport is rolling.
+    ///
+    /// Aimed at where timecode is *now*, not where it was when the load began.
+    ///
+    /// - Parameters:
+    ///   - reel: The reel that loaded.
+    ///   - generation: The project it was loaded for.
+    private func startLoadedReelUnderMTC(_ reel: VideoReel, generation: Int) async {
+        guard currentReelId == reel.id, let player = currentPlayer, let item = player.currentItem else { return }
+
+        let deadline = Date().addingTimeInterval(Self.itemReadyTimeout)
+        while item.status == .unknown, Date() < deadline {
+            try? await Task.sleep(nanoseconds: Self.itemReadyPollNanoseconds)
+        }
+
+        guard generation == projectGeneration, currentPlayer === player, currentReelId == reel.id,
+              isMTCSynced, timeline.videoReel(at: mtcTargetFrame)?.id == reel.id else { return }
+
+        if startPictureProjected(of: reel) {
+            syncAudioClips()
+            return
+        }
+        seekWithinReel(reel, timelineFrame: mtcTargetFrame, resumeAfterSeek: true) { [weak self] in
+            self?.syncAudioClips()
+        }
+    }
+
+    /// Starts picture where the transport is, by projecting from the chase pairing.
+    ///
+    /// `play()` and a seek start picture from where it *is* when they land, which
+    /// for a reel that had to load is a few frames after the transport left -
+    /// and, with nothing to correct it, a few frames late for good. This asks
+    /// the player for the position the transport will be at a moment from now,
+    /// which is what `setRate(_:time:atHostTime:)` is for.
+    ///
+    /// - Parameter reel: The loaded reel.
+    /// - Returns: Whether picture was started. `false` leaves it for the caller
+    ///   to start the ordinary way: no usable pairing, the item not ready, or the
+    ///   transport not rolling.
+    private func startPictureProjected(of reel: VideoReel) -> Bool {
+        guard let player = currentPlayer, player.currentItem?.status == .readyToPlay,
+              reel.id == currentReelId, isPlaying, isMTCSynced, !isPictureParked,
+              let pairing = trustedChasePairing() else { return false }
+
+        let fps = timeline.config.frameRate.fps
+        let aimedHost = Self.hostTime(DispatchTime.now().rawValue, plus: Self.projectedStartLeadFrames / fps)
+        let aimedFrame = Int(projectedFrame(from: pairing, at: aimedHost).rounded(.up))
+        guard let itemTime = reel.sourceCMTime(at: aimedFrame) else { return false }
+
+        let frameHost = Self.hostTime(pairing.hostTime, plus: Double(aimedFrame - pairing.frame) / fps)
+        player.setRate(1.0, time: itemTime, atHostTime: CMClockMakeHostTimeFromSystemUnits(frameHost))
+        hasPrerolled = false
+        return true
     }
 
     /// Legacy method - redirects to syncToMTC
@@ -1835,10 +2402,40 @@ final class PlaybackEngine: ObservableObject {
     /// Whether a seek is currently in progress (prevents overlapping seeks)
     private var isSeekingVideo = false
 
-    /// Target frame for pending seek (coalesces rapid seeks)
-    private var pendingVideoSeekFrame: Int?
+    /// A seek asked for while another was still landing.
+    ///
+    /// It keeps everything it was asked with. It used to keep only the frame and
+    /// be replayed against the reel of the seek that finished, so when the
+    /// player had been replaced in between - a reel switch under rolling
+    /// timecode - the new reel's seek was aimed at the old reel, refused, and
+    /// lost: the new reel sat on its first frame.
+    private struct PendingVideoSeek {
+        let reel: VideoReel
+        let frame: Int
+        let resumeAfterSeek: Bool
+        let completion: () -> Void
+    }
 
-    private func seekWithinReel(
+    /// The seek waiting for the one in flight. Only the newest is kept.
+    private var pendingVideoSeek: PendingVideoSeek?
+
+    /// Moves the picture of `reel` to a timeline frame.
+    ///
+    /// Internal for tests, which need to hold a seek in flight while the
+    /// player is swapped.
+    ///
+    /// A request that arrives while a seek is landing is kept and replayed when
+    /// it lands; a newer one replaces it. The completion of a replaced request
+    /// runs at once - its work is subsumed by the request that replaced it -
+    /// and the completion of the kept one runs when that seek lands, or at once
+    /// if its reel has gone by then.
+    ///
+    /// - Parameters:
+    ///   - reel: The reel the frame belongs to. Ignored unless it is the loaded one.
+    ///   - timelineFrame: Timeline frame to land on.
+    ///   - resumeAfterSeek: Whether to play once landed, if the transport is rolling.
+    ///   - completion: Called once the request has been dealt with.
+    func seekWithinReel(
         _ reel: VideoReel,
         timelineFrame: Int,
         resumeAfterSeek: Bool,
@@ -1857,8 +2454,13 @@ final class PlaybackEngine: ObservableObject {
 
         // Coalesce rapid seeks - if seek in progress, queue this one
         if isSeekingVideo {
-            pendingVideoSeekFrame = timelineFrame
-            completion()
+            pendingVideoSeek?.completion()
+            pendingVideoSeek = PendingVideoSeek(
+                reel: reel,
+                frame: timelineFrame,
+                resumeAfterSeek: resumeAfterSeek,
+                completion: completion
+            )
             return
         }
 
@@ -1866,7 +2468,7 @@ final class PlaybackEngine: ObservableObject {
         isSeekingVideo = true
         let completionBox = SeekCompletionBox(completion)
         let generation = projectGeneration
-        pendingVideoSeekFrame = nil
+        pendingVideoSeek = nil
         hasPrerolled = false  // A seek discards the primed pipelines.
 
         // Exact, on the source's own frame grid. A 600-tick CMTime cannot land
@@ -1892,10 +2494,21 @@ final class PlaybackEngine: ObservableObject {
 
                 self.isSeekingVideo = false
 
-                // Check for pending seek
-                if let pending = self.pendingVideoSeekFrame {
-                    self.pendingVideoSeekFrame = nil
-                    self.seekWithinReel(reel, timelineFrame: pending, resumeAfterSeek: resumeAfterSeek) {}
+                // Check for pending seek. It is replayed against its own reel,
+                // which `seekWithinReel` refuses if that is no longer the
+                // loaded one - and then its completion must still run.
+                if let pending = self.pendingVideoSeek {
+                    self.pendingVideoSeek = nil
+                    if pending.reel.id == self.currentReelId {
+                        self.seekWithinReel(
+                            pending.reel,
+                            timelineFrame: pending.frame,
+                            resumeAfterSeek: pending.resumeAfterSeek,
+                            completion: pending.completion
+                        )
+                    } else {
+                        pending.completion()
+                    }
                 } else if completed && resumeAfterSeek && self.isPlaying
                             && !self.isPictureParked {
                     // Not while held: timecode has gone quiet, and a seek
@@ -1937,7 +2550,9 @@ final class PlaybackEngine: ObservableObject {
     }
 
     /// Preload a reel for seamless transition
-    private func preloadReel(_ reel: VideoReel) {
+    ///
+    /// Internal for tests, which swap the player on demand.
+    func preloadReel(_ reel: VideoReel) {
         preloadingReelId = reel.id
         let generation = projectGeneration
 
@@ -1969,7 +2584,9 @@ final class PlaybackEngine: ObservableObject {
     }
 
     /// Switch to the preloaded player
-    private func switchToPreloadedPlayer(_ reel: VideoReel) {
+    ///
+    /// Internal for tests; the engine itself calls it when a reel ends.
+    func switchToPreloadedPlayer(_ reel: VideoReel) {
         guard let preload = preloadPlayer, preloadingReelId == reel.id else { return }
 
         // Pause current
@@ -2003,6 +2620,7 @@ final class PlaybackEngine: ObservableObject {
     /// Start advancing time during a gap
     private func startGapPlayback() {
         stopGapPlayback()
+        gapPairing = ClockPairing(frame: currentFrame, hostTime: DispatchTime.now().rawValue)
 
         // Create timer that fires at frame rate on main run loop
         let interval = 1.0 / frameRate.fps
@@ -2020,6 +2638,7 @@ final class PlaybackEngine: ObservableObject {
     private func stopGapPlayback() {
         gapTimer?.invalidate()
         gapTimer = nil
+        gapPairing = nil
     }
 
     /// Advance one frame during gap playback
@@ -2030,6 +2649,7 @@ final class PlaybackEngine: ObservableObject {
         }
 
         currentFrame += 1
+        gapPairing = ClockPairing(frame: currentFrame, hostTime: DispatchTime.now().rawValue)
         updateCurrentTimecode()
 
         if let reel = timeline.videoReel(at: currentFrame),
@@ -2074,6 +2694,10 @@ final class PlaybackEngine: ObservableObject {
 
         debugPrint("startActiveAudioClips: frame=\(currentFrame), activeClips=\(activeClips.count), totalClips=\(totalClips), lanes=\(timeline.audioLanes.count)")
 
+        // Clips about to begin are loaded and given their start whether or not
+        // anything is sounding yet.
+        defer { prepareUpcomingAudioClips() }
+
         guard !activeClips.isEmpty else {
             debugPrint("startActiveAudioClips: no active clips at current frame")
             return
@@ -2107,7 +2731,7 @@ final class PlaybackEngine: ObservableObject {
     /// Load an audio clip for playback
     private func loadAudioClip(_ clip: AudioClip, lane: AudioLane) {
         // Prevent duplicate load attempts while async loading is in progress
-        guard !loadingClipIds.contains(clip.id) else {
+        guard audioLoadTokens[clip.id] == nil else {
             return
         }
 
@@ -2136,7 +2760,8 @@ final class PlaybackEngine: ObservableObject {
             }
         }
 
-        loadingClipIds.insert(clip.id)
+        let loadToken = UUID()
+        audioLoadTokens[clip.id] = loadToken
 
         debugPrint("loadAudioClip: starting for clip \(clip.id), sourceType=\(clip.sourceType), trackIndex=\(trackIndex)")
         let clipSnapshot = clip
@@ -2180,7 +2805,14 @@ final class PlaybackEngine: ObservableObject {
                         self.discardAudioPlayback(playback)
                         return
                     }
-                    self.loadingClipIds.remove(clipSnapshot.id)
+                    // Superseded: the clip was invalidated while this loaded, and
+                    // a newer load may be running for it. Installing this one as
+                    // well would leave two players for the clip.
+                    guard self.audioLoadTokens[clipSnapshot.id] == loadToken else {
+                        self.discardAudioPlayback(playback)
+                        return
+                    }
+                    self.audioLoadTokens.removeValue(forKey: clipSnapshot.id)
                     // The timeline can be replaced while the file loads; a clip
                     // from the old one must not be started under the new.
                     let stillInTimeline = self.timeline.audioLanes.contains { lane in
@@ -2193,19 +2825,25 @@ final class PlaybackEngine: ObservableObject {
                     }
                     self.audioPlayers[clipSnapshot.id] = playback
                     self.failedClipCooldowns.removeValue(forKey: clipSnapshot.id) // Clear any previous failure
-                    self.scheduleAudioPlayback(
-                        playback,
-                        clip: clipSnapshot,
-                        lane: laneSnapshot,
-                        shouldPlay: self.shouldMediaRoll
-                    )
+                    if clipSnapshot.isActive(at: self.currentFrame) {
+                        self.scheduleAudioPlayback(
+                            playback,
+                            clip: clipSnapshot,
+                            lane: laneSnapshot,
+                            shouldPlay: self.shouldMediaRoll
+                        )
+                    } else {
+                        // Loaded ahead of its start: give it that start.
+                        self.armAudioStart(playback, clip: clipSnapshot, lane: laneSnapshot)
+                    }
                 }
             } catch {
                 debugPrint("PlaybackEngine: Failed to load audio clip: \(error)")
                 diagnosticLog(.error, .audio, "Failed to load audio clip: \(error.localizedDescription)")
                 await MainActor.run {
-                    guard generation == self.projectGeneration else { return }
-                    self.loadingClipIds.remove(clipSnapshot.id)
+                    guard generation == self.projectGeneration,
+                          self.audioLoadTokens[clipSnapshot.id] == loadToken else { return }
+                    self.audioLoadTokens.removeValue(forKey: clipSnapshot.id)
                     self.failedClipCooldowns[clipSnapshot.id] = Date() // Start cooldown
                 }
             }
@@ -2216,14 +2854,231 @@ final class PlaybackEngine: ObservableObject {
     private func stopAllAudioClips() {
         for playback in audioPlayers.values {
             playback.player.stop()
+            // `stop()` clears the scheduled start along with everything else.
+            playback.pendingStart = nil
         }
     }
 
     /// Holds every audio node without clearing its scheduled region.
+    ///
+    /// A node still waiting for its scheduled start is stopped instead:
+    /// pausing it and resuming with `play()` would start it at once rather than
+    /// at the instant it was given, so it is re-armed later from a fresh clock.
     private func pauseAllAudioClips() {
         for playback in audioPlayers.values where playback.player.isPlaying {
-            playback.player.pause()
+            if playback.isWaitingToStart {
+                cancelAudioStart(playback)
+            } else {
+                playback.player.pause()
+            }
         }
+    }
+
+    /// Drops a scheduled start and what was scheduled with it.
+    private func cancelAudioStart(_ playback: AudioClipPlayback) {
+        playback.player.stop()
+        playback.pendingStart = nil
+        playback.scheduledSourceTime = nil
+    }
+
+    /// Drops every start still waiting, leaving the clips loaded.
+    private func cancelWaitingAudioStarts() {
+        for playback in audioPlayers.values where playback.pendingStart != nil {
+            cancelAudioStart(playback)
+        }
+    }
+
+    /// Drops the starts of clips that have moved or gone since they were given.
+    private func revalidateAudioStarts() {
+        var hasCancelled = false
+        for (id, playback) in audioPlayers {
+            guard let pending = playback.pendingStart else { continue }
+            let clip = timeline.audioLanes.lazy.flatMap { $0.clips }.first { $0.id == id }
+            // By what would sound at that frame, not merely whether the clip
+            // covers it: nudged a few frames, it still does, out of place.
+            if clip?.sourceTime(at: pending.frame, masterFrameRate: frameRate) != playback.scheduledSourceTime {
+                cancelAudioStart(playback)
+                hasCancelled = true
+            }
+        }
+        if hasCancelled { requestAudioSync() }
+    }
+
+    /// Has the next tick sync audio instead of waiting out the interval.
+    ///
+    /// For when a start was cancelled with the transport still rolling: the
+    /// clip may be due before the interval is up, and would come in late.
+    private func requestAudioSync() {
+        lastAudioSyncFrame = -1
+    }
+
+    // MARK: Clip starts
+
+    /// Whether the clip's player is playing. A test seam.
+    func audioClipIsPlaying(_ id: UUID) -> Bool {
+        audioPlayers[id]?.player.isPlaying ?? false
+    }
+
+    /// Whether the clip's player holds a start that has not come yet. A test seam.
+    func audioClipIsWaitingToStart(_ id: UUID) -> Bool {
+        audioPlayers[id]?.isWaitingToStart ?? false
+    }
+
+    /// The host time a clip's player was scheduled to begin at. A test seam.
+    func audioClipStartHostTime(_ id: UUID) -> UInt64? {
+        audioPlayers[id]?.pendingStart?.hostTime
+    }
+
+    /// Where, in the clip's source, its player is now rendering. A test seam.
+    ///
+    /// The source time scheduling began from plus how long the player has run,
+    /// so it says what is *audible* rather than what was asked for.
+    /// - Returns: Seconds into the source, `nil` if the clip is not playing.
+    func audioClipSourceSeconds(_ id: UUID) -> Double? {
+        guard let playback = audioPlayers[id],
+              let base = playback.scheduledSourceTime,
+              let nodeTime = playback.player.lastRenderTime,
+              let playerTime = playback.player.playerTime(forNodeTime: nodeTime) else { return nil }
+        return base + Double(playerTime.sampleTime) / playerTime.sampleRate
+    }
+
+    /// How many player nodes are attached to the audio engine. A test seam:
+    /// a player that nothing refers to is still attached, and still sounds.
+    var attachedAudioPlayerCount: Int {
+        audioEngine.attachedNodes.filter { $0 is AVAudioPlayerNode }.count
+    }
+
+    /// Clips that begin within the look-ahead after the playhead.
+    private func upcomingAudioClips() -> [(lane: AudioLane, clip: AudioClip)] {
+        let lookAhead = Int(Self.audioLookAheadSeconds * frameRate.fps)
+        var result: [(lane: AudioLane, clip: AudioClip)] = []
+        for lane in timeline.audioLanes {
+            for clip in lane.clips
+            where clip.timelineStartFrame > currentFrame && clip.timelineStartFrame <= currentFrame + lookAhead {
+                result.append((lane: lane, clip: clip))
+            }
+        }
+        return result
+    }
+
+    /// Loads the clips that are about to begin and schedules each to start on
+    /// its first frame.
+    ///
+    /// ## Why this exists
+    ///
+    /// Clips used to be noticed by the audio sync, which runs every 30 frames
+    /// and only looked at what was under the playhead. A clip placed at frame 40
+    /// was found at 62, loaded then, and started from 22 frames in - late by
+    /// most of a second with its head missing.
+    ///
+    /// Now the player is loaded ahead, given its start with `play(at:)` for the
+    /// host time its first frame falls on, and left to begin by itself.
+    private func prepareUpcomingAudioClips() {
+        for (lane, clip) in upcomingAudioClips() {
+            if let playback = audioPlayers[clip.id] {
+                armAudioStart(playback, clip: clip, lane: lane)
+            } else {
+                loadAudioClip(clip, lane: lane)
+            }
+        }
+    }
+
+    /// Schedules a loaded clip to begin on its first frame.
+    ///
+    /// Does nothing unless the transport is rolling, a clock to reckon the host
+    /// time by exists, and the start is far enough ahead to be honoured. A clip
+    /// that cannot be armed is started by the sync once it is under the
+    /// playhead, as before.
+    private func armAudioStart(_ playback: AudioClipPlayback, clip: AudioClip, lane: AudioLane) {
+        guard shouldMediaRoll, !playback.isWaitingToStart,
+              let hostTime = hostTime(reaching: clip.timelineStartFrame),
+              Self.millisecondsUntil(hostTime: hostTime) >= Self.minimumAudioStartLeadMilliseconds else { return }
+        scheduleAudioPlayback(
+            playback,
+            clip: clip,
+            lane: lane,
+            shouldPlay: true,
+            atHostTime: hostTime,
+            atTimelineFrame: clip.timelineStartFrame
+        )
+    }
+
+    // MARK: Timeline clock
+
+    /// `base` moved by `seconds`, which may be negative.
+    private static func hostTime(_ base: UInt64, plus seconds: Double) -> UInt64 {
+        seconds >= 0
+            ? base &+ machTicks(seconds: seconds)
+            : base &- machTicks(seconds: -seconds)
+    }
+
+    /// Seconds from `earlier` to `later`, both `mach_absolute_time` units.
+    private static func seconds(from earlier: UInt64, to later: UInt64) -> Double {
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let ticks = Double(later) - Double(earlier)
+        return ticks * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
+    }
+
+    /// The timeline frame the transport is at, as a continuous value, and the
+    /// host time that was true at.
+    ///
+    /// Whichever clock is driving: the chase pairing under MTC, the gap clock
+    /// in a gap, the player's own clock when picture is playing locally.
+    private func timelineClock() -> (frame: Double, hostTime: UInt64)? {
+        // Picture rolling in step with timecode is as good a clock once the
+        // pairing has been dropped, which a long roll's clock drift does.
+        if isMTCSynced, let pairing = trustedChasePairing() {
+            return (Double(pairing.frame), pairing.hostTime)
+        }
+        guard !isSeekingVideo, !isPictureParked else { return nil }
+        if gapTimer != nil, let pairing = gapPairing {
+            return (Double(pairing.frame), pairing.hostTime)
+        }
+        guard let player = currentPlayer, let reel = activeReel,
+              player.rate != 0, player.currentItem?.status == .readyToPlay else { return nil }
+        let itemTime = player.currentTime()
+        guard itemTime.isNumeric else { return nil }
+        let host = DispatchTime.now().rawValue
+        let sourceFrame = itemTime.seconds / reel.sourceFrameDuration.seconds
+        return (sourceFrame - Double(reel.sourceStartFrame) + Double(reel.timelineStartFrame), host)
+    }
+
+    /// The host time at which the transport reaches a timeline frame.
+    ///
+    /// - Returns: `nil` when no clock is running to say.
+    private func hostTime(reaching frame: Int) -> UInt64? {
+        guard let clock = timelineClock() else { return nil }
+        return Self.hostTime(clock.hostTime, plus: (Double(frame) - clock.frame) / timeline.config.frameRate.fps)
+    }
+
+    /// The chase pairing, if it can still be relied on.
+    ///
+    /// Held only while chasing and while timecode is still arriving: a quiet
+    /// transport has stopped being the clock the pairing was taken from.
+    private func trustedChasePairing() -> ClockPairing? {
+        guard let pairing = chasePairing, isMTCSynced,
+              Date().timeIntervalSince(lastMTCArrival) < Self.mtcStaleAfter else { return nil }
+        return pairing
+    }
+
+    /// Notes when the transport reaches a frame. See ``chasePairing``.
+    private func recordChasePairing(frame: Int, hostTime: UInt64) {
+        chasePairing = ClockPairing(frame: frame, hostTime: hostTime)
+    }
+
+    /// Forgets the chase pairing, and the audio starts that were reckoned from it.
+    ///
+    /// Starts are dropped even without a pairing: they may have been reckoned
+    /// from the player's clock, and that has moved too.
+    private func invalidateChasePairing() {
+        chasePairing = nil
+        cancelWaitingAudioStarts()
+    }
+
+    /// Where the pairing says the transport is at a host time, in frames.
+    private func projectedFrame(from pairing: ClockPairing, at hostTime: UInt64) -> Double {
+        Double(pairing.frame) + Self.seconds(from: pairing.hostTime, to: hostTime) * timeline.config.frameRate.fps
     }
 
     /// Sync audio clips to current position
@@ -2235,11 +3090,14 @@ final class PlaybackEngine: ObservableObject {
     private func syncAudioClips() {
         // Get currently active clips
         let activeClips = timeline.audioClipsAtPlayhead(at: currentFrame)
-        let activeIds = Set(activeClips.map { $0.clip.id })
+        let upcoming = upcomingAudioClips()
+        // Players for clips about to begin are kept: they were loaded for it,
+        // and may be holding a start.
+        let keepIds = Set(activeClips.map { $0.clip.id }).union(upcoming.map { $0.clip.id })
 
-        // Remove clips that are no longer active
+        // Remove clips that are neither active nor about to be
         for id in Array(audioPlayers.keys) {
-            if !activeIds.contains(id) {
+            if !keepIds.contains(id) {
                 removeAudioPlayback(id: id)
             }
         }
@@ -2248,6 +3106,14 @@ final class PlaybackEngine: ObservableObject {
         for (lane, clip) in activeClips {
             if let playback = audioPlayers[clip.id] {
                 syncAudioPlayer(playback, for: clip, lane: lane, shouldPlay: shouldMediaRoll)
+            } else {
+                loadAudioClip(clip, lane: lane)
+            }
+        }
+
+        for (lane, clip) in upcoming {
+            if let playback = audioPlayers[clip.id] {
+                armAudioStart(playback, clip: clip, lane: lane)
             } else {
                 loadAudioClip(clip, lane: lane)
             }
@@ -2368,6 +3234,16 @@ final class PlaybackEngine: ObservableObject {
         }
         applyOutputMappingIfNeeded(playback, lane: lane)
         applyGain(playbackGain(for: clip, lane: lane), to: playback)
+
+        // A player holding a start is left alone until it comes: its player time
+        // is negative until then, which reads as a clip far behind the playhead
+        // and would be "corrected" by throwing the start away.
+        if playback.isWaitingToStart {
+            if !shouldPlay { cancelAudioStart(playback) }
+            return
+        }
+        playback.pendingStart = nil
+
         guard let sourceTime = clip.sourceTime(at: currentFrame, masterFrameRate: frameRate) else { return }
 
         let currentSeconds: Double? = {
@@ -2439,10 +3315,14 @@ final class PlaybackEngine: ObservableObject {
         clip: AudioClip,
         lane: AudioLane,
         shouldPlay: Bool,
-        atHostTime hostTime: UInt64? = nil
+        atHostTime hostTime: UInt64? = nil,
+        atTimelineFrame timelineFrame: Int? = nil
     ) {
-        guard let sourceTime = clip.sourceTime(at: currentFrame, masterFrameRate: frameRate) else {
-            debugPrint("SCHEDULE: clip \(clip.id) not active at frame \(currentFrame) - nothing scheduled")
+        // The frame the schedule begins from: the playhead, or - for a clip given
+        // its start ahead of time - the clip's own first frame.
+        let startTimelineFrame = timelineFrame ?? currentFrame
+        guard let sourceTime = clip.sourceTime(at: startTimelineFrame, masterFrameRate: frameRate) else {
+            debugPrint("SCHEDULE: clip \(clip.id) not active at frame \(startTimelineFrame) - nothing scheduled")
             return
         }
 
@@ -2452,7 +3332,7 @@ final class PlaybackEngine: ObservableObject {
         // Use rounded sample positions for NTSC frame rate accuracy
         // Truncation at 29.97 fps loses ~0.6 samples/frame, causing drift over time
         let startFrame = samplePosition(sourceTime: sourceTime, sampleRate: sampleRate)
-        let remainingSeconds = Double(max(0, clip.timelineEndFrame - currentFrame)) / frameRate.fps
+        let remainingSeconds = Double(max(0, clip.timelineEndFrame - startTimelineFrame)) / frameRate.fps
         let maxFrames = sampleCount(seconds: remainingSeconds, sampleRate: sampleRate)
         let availableFrames = max(0, file.length - startFrame)
         let frameCount = AVAudioFrameCount(min(Double(availableFrames), Double(maxFrames)))
@@ -2468,6 +3348,7 @@ final class PlaybackEngine: ObservableObject {
         }
 
         playback.player.stop()
+        playback.pendingStart = nil
         applyGain(playbackGain(for: clip, lane: lane), to: playback)
         playback.player.scheduleSegment(file, startingFrame: startFrame, frameCount: frameCount, at: nil)
         playback.scheduledSourceTime = sourceTime
@@ -2484,8 +3365,10 @@ final class PlaybackEngine: ObservableObject {
             )
             if let hostTime {
                 playback.player.play(at: AVAudioTime(hostTime: hostTime))
+                playback.pendingStart = PendingAudioStart(frame: startTimelineFrame, hostTime: hostTime)
             } else {
                 playback.player.play()
+                playback.pendingStart = nil
             }
         }
     }
@@ -2606,7 +3489,8 @@ final class PlaybackEngine: ObservableObject {
     func invalidateAudioClip(id: UUID) {
         removeAudioPlayback(id: id)
         failedClipCooldowns.removeValue(forKey: id)
-        loadingClipIds.remove(id)
+        // Disowns a load in flight, so that when it lands it discards itself.
+        audioLoadTokens.removeValue(forKey: id)
     }
 
     private func removeAudioPlayback(id: UUID) {
@@ -3002,10 +3886,10 @@ final class PlaybackEngine: ObservableObject {
         // Remove any existing sample rate listener before changing devices
         removeSampleRateListener()
 
-        if let uid = audioOutputDeviceUID, let deviceID = deviceID(for: uid) {
+        if let uid = audioOutputDeviceUID, let deviceID = outputDeviceLookup.deviceForUID(uid) {
             audioOutputDeviceID = deviceID
         } else {
-            audioOutputDeviceID = defaultOutputDeviceID()
+            audioOutputDeviceID = outputDeviceLookup.systemDefault()
             if audioOutputDeviceUID != nil {
                 debugPrint("WARNING: Device '\(audioOutputDeviceUID!)' not found, using system default")
             }
@@ -3318,6 +4202,52 @@ final class PlaybackEngine: ObservableObject {
         return uidValue as String
     }
 
+    /// How the engine looks up output devices. Replaceable by a test.
+    struct OutputDeviceLookup {
+        /// The device with a UID, if it is present.
+        var deviceForUID: (String) -> AudioDeviceID?
+        /// The system default output device.
+        var systemDefault: () -> AudioDeviceID?
+    }
+
+    /// The lookup in use. CoreAudio unless a test replaces it.
+    lazy var outputDeviceLookup = OutputDeviceLookup(
+        deviceForUID: { [unowned self] in self.deviceID(for: $0) },
+        systemDefault: { [unowned self] in self.defaultOutputDeviceID() }
+    )
+
+    /// How many times the engine has been rebuilt for a different output
+    /// device. A test seam.
+    private(set) var outputDeviceChangeCount = 0
+
+    /// The device the selection means right now: the chosen one if it is
+    /// present, otherwise the system default.
+    private func resolveOutputDeviceID() -> AudioDeviceID? {
+        if let uid = audioOutputDeviceUID, let chosen = outputDeviceLookup.deviceForUID(uid) {
+            return chosen
+        }
+        return outputDeviceLookup.systemDefault()
+    }
+
+    /// Follows the device list or the system default having changed.
+    ///
+    /// The engine pinned whichever device was default when it was configured,
+    /// so with "System Default" selected a changed default - or the unplugging
+    /// of the device it had pinned - was not followed until wake or a manual
+    /// choice. A chosen device that disappears resolves to the default, and
+    /// resolves back to itself when it returns.
+    ///
+    /// Does nothing when the selection still means the same device: a rebuild
+    /// stops the engine and re-opens the interface, which is not free, and the
+    /// list changes for reasons that have nothing to do with the output.
+    func outputDevicesDidChange() {
+        guard resolveOutputDeviceID() != audioOutputDeviceID else { return }
+        outputDeviceChangeCount += 1
+        diagnosticLog(.info, .audio, "Output device changed under the selection; reconfiguring")
+        updateAudioOutputDeviceSettings()
+        reconfigureAudioEngineForOutputChange()
+    }
+
     private func defaultOutputDeviceID() -> AudioDeviceID? {
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -3473,7 +4403,7 @@ final class PlaybackEngine: ObservableObject {
             // its 200ms rolling threshold, so this once-per-second check is
             // cheap when aligned and repairs genuine long-take drift.
             let framesSinceLastAudioSync = abs(currentFrame - lastAudioSyncFrame)
-            if framesSinceLastAudioSync >= 30 || lastAudioSyncFrame < 0 {
+            if framesSinceLastAudioSync >= Self.audioSyncIntervalFrames || lastAudioSyncFrame < 0 {
                 syncAudioClips()
                 lastAudioSyncFrame = currentFrame
             }
@@ -3534,7 +4464,7 @@ final class PlaybackEngine: ObservableObject {
             // Throttle audio sync - only sync every ~30 frames to reduce load
             let framesSinceLastSync = abs(currentFrame - lastAudioSyncFrame)
             let isSignificantJump = abs(currentFrame - previousFrame) > 5
-            if framesSinceLastSync >= 30 || isSignificantJump || lastAudioSyncFrame < 0 {
+            if framesSinceLastSync >= Self.audioSyncIntervalFrames || isSignificantJump || lastAudioSyncFrame < 0 {
                 syncAudioClips()
                 lastAudioSyncFrame = currentFrame
             }
@@ -3767,6 +4697,7 @@ final class PlaybackEngine: ObservableObject {
         loadReelUnderRestingPlayhead()
         retryOfflineReelIfSourceChanged()
         removeAudioPlayersNotInTimeline()
+        revalidateAudioStarts()
     }
 
     /// Loads the reel under a parked playhead when a timeline change put it there.
@@ -3944,11 +4875,15 @@ final class PlaybackEngine: ObservableObject {
         // Seek, park and locate state describes a position in the old project.
         resetSeekState()
         isSeekingVideo = false
-        pendingVideoSeekFrame = nil
+        pendingVideoSeek = nil
         isPictureParked = false
         parkedAtFrame = 0
         advancesWhileParked = 0
         hasScheduledChaseLock = false
+        cancelPrerollStart()
+        chasePairing = nil
+        gapPairing = nil
+        mtcLoadingReelId = nil
         pendingLocateFrame = nil
         mtcTargetFrame = 0
         hasPrerolled = false
@@ -3961,7 +4896,7 @@ final class PlaybackEngine: ObservableObject {
         for id in Array(audioPlayers.keys) {
             removeAudioPlayback(id: id)
         }
-        loadingClipIds.removeAll()
+        audioLoadTokens.removeAll()
         failedClipCooldowns.removeAll()
 
         isPlaying = false
@@ -3986,6 +4921,26 @@ final class PlaybackEngine: ObservableObject {
         // The cleanup() method should be called before deallocation.
         // The audio engine and timer will be cleaned up automatically when released.
     }
+}
+
+// MARK: - Pre-roll Hold
+
+/// A reel held on its first frame while timecode pre-rolls into it.
+struct PrerollHold: Equatable {
+    /// The reel being rolled into, which is the one in the player.
+    let reelId: UUID
+    /// Timeline frame where that reel's picture begins.
+    let startFrame: Int
+    /// Unclamped timeline frame where the pre-roll began.
+    ///
+    /// Timecode between this and ``startFrame`` is the transport rolling
+    /// towards the reel; anything earlier is a fresh locate.
+    let lockFrame: Int
+    /// Whether the reel's scheduled start has been handed to the player.
+    ///
+    /// The start is issued a moment before the reel is reached and its token
+    /// is spent then, so "no token" alone does not mean nothing was scheduled.
+    var hasIssuedStart = false
 }
 
 // MARK: - Errors

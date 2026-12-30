@@ -15,6 +15,17 @@ import VideoToolbox
 
 // MARK: - Sendable Wrappers for AVFoundation Types
 
+/// A cancelled optimization that still finished some files.
+///
+/// Cancelling stops the file in progress; it does not un-make the ones already
+/// written. Throwing a bare cancellation discarded them - the outputs sat in
+/// "Optimized Media" and the project kept pointing at the originals. The caller
+/// repoints the project at what finished.
+struct OptimizationCancelledWithResults: Error, Sendable {
+    /// The files that finished before the cancel.
+    let result: OptimizationResult
+}
+
 /// Thread-safe wrapper for AVAssetWriterInput used in requestMediaDataWhenReady closures.
 ///
 /// AVAssetWriterInput is not Sendable, but we need to access it from dispatch queue callbacks.
@@ -503,10 +514,11 @@ actor MediaOptimizationService: MediaOptimizationServiceProtocol {
             throw MediaOptimizationError.noItemsToOptimize
         }
 
-        // Check disk space - we need space for optimized copies (not replacing originals)
+        // Check disk space - we need space for optimized copies (not replacing originals).
+        // The copies are written beside the project, which is often not the system disk.
         let requiredSpace = itemsToOptimize.reduce(0) { $0 + $1.estimatedOptimizedSize }
-        let availableSpace = try availableDiskSpace()
-        if availableSpace < requiredSpace {
+        if let availableSpace = try Self.availableDiskSpace(forFolder: options.optimizedMediaFolderURL),
+           availableSpace < requiredSpace {
             throw MediaOptimizationError.insufficientDiskSpace(required: requiredSpace, available: availableSpace)
         }
 
@@ -520,9 +532,12 @@ actor MediaOptimizationService: MediaOptimizationServiceProtocol {
         try FileManager.default.createDirectory(at: optimizedMediaFolder, withIntermediateDirectories: true)
         debugPrint("MediaOptimizationService: Created Optimized Media folder at \(optimizedMediaFolder.path)")
 
+        var wasCancelled = false
+
         for (index, item) in itemsToOptimize.enumerated() {
             if isCancelled {
-                throw MediaOptimizationError.cancelled
+                wasCancelled = true
+                break
             }
 
             // Report progress
@@ -564,11 +579,31 @@ actor MediaOptimizationService: MediaOptimizationServiceProtocol {
                     failedCount += 1
                 }
             } catch {
+                // Stopped by the user, not failed: leave it uncounted and stop.
+                if isCancelled || Self.isCancellation(error) {
+                    wasCancelled = true
+                    break
+                }
                 failedCount += 1
                 // Create failed result
                 // Note: We need to get the original URL somehow - for now using a placeholder approach
                 debugPrint("MediaOptimizationService: Failed to optimize \(item.displayName): \(error)")
             }
+        }
+
+        if wasCancelled {
+            let partial = OptimizationResult(
+                itemResults: itemResults,
+                optimizedCount: optimizedCount,
+                skippedCount: items.count - itemsToOptimize.count,
+                failedCount: failedCount,
+                totalSavedBytes: totalSaved,
+                optimizedMediaFolder: optimizedMediaFolder
+            )
+            if partial.successfulItems.isEmpty {
+                throw MediaOptimizationError.cancelled
+            }
+            throw OptimizationCancelledWithResults(result: partial)
         }
 
         // Final progress
@@ -688,9 +723,15 @@ actor MediaOptimizationService: MediaOptimizationServiceProtocol {
                 success: true
             )
         } catch {
-            diagnosticLog(.error, .media, "Optimization failed for \(item.displayName): \(error.localizedDescription)")
             // Clean up partial output if exists
             try? FileManager.default.removeItem(at: outputURL)
+
+            // A cancel is not a failure of this file. Passing it on lets the run
+            // stop here instead of recording the file as failed and carrying on.
+            if isCancelled || Self.isCancellation(error) {
+                throw MediaOptimizationError.cancelled
+            }
+            diagnosticLog(.error, .media, "Optimization failed for \(item.displayName): \(error.localizedDescription)")
 
             return OptimizedItemResult(
                 mediaItemId: item.mediaItemId,
@@ -1128,10 +1169,31 @@ actor MediaOptimizationService: MediaOptimizationServiceProtocol {
         return asbd?.pointee.mSampleRate
     }
 
-    private func availableDiskSpace() throws -> UInt64 {
-        let fileURL = URL(fileURLWithPath: NSHomeDirectory())
-        let values = try fileURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return UInt64(values.volumeAvailableCapacityForImportantUsage ?? 0)
+    /// Free space on the volume a folder is, or would be, on.
+    ///
+    /// The output folder may not exist yet, so the nearest existing ancestor
+    /// stands in for it: a folder and its parent are on the same volume unless
+    /// the folder is itself a mount point, which a new folder cannot be.
+    ///
+    /// - Parameter folder: Where output will be written.
+    /// - Returns: Bytes available for important usage, or `nil` when the system
+    ///   does not say - in which case the check is skipped rather than failed.
+    nonisolated static func availableDiskSpace(forFolder folder: URL) throws -> UInt64? {
+        var existing = folder.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: existing.path), existing.path != "/" {
+            existing = existing.deletingLastPathComponent()
+        }
+        let values = try existing.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values.volumeAvailableCapacityForImportantUsage.map { UInt64(max(0, $0)) }
+    }
+
+    /// Whether an error is the user's cancel arriving by whichever route.
+    private nonisolated static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let optimizationError = error as? MediaOptimizationError, case .cancelled = optimizationError {
+            return true
+        }
+        return false
     }
 
     // MARK: - Cancellation

@@ -131,6 +131,9 @@ struct MultiTrackTimelineView: View {
     /// Counter that asks the timeline to frame its content. Each new value is
     /// one request; see `TimelineViewModel.requestZoomToFitContent()`.
     var zoomToFitContentRequest: Int = 0
+    /// Counter that asks the timeline to frame one reel; see
+    /// `TimelineViewModel.requestZoomToFitReel()`.
+    var zoomToFitReelRequest: Int = 0
 
     // MARK: - State
 
@@ -156,12 +159,6 @@ struct MultiTrackTimelineView: View {
     // Multi-selection state for marquee selection
     @State private var selectedVideoReelIds: Set<UUID> = []
     @State private var selectedAudioClipIds: Set<UUID> = []
-
-    // Clipboard state for cut/copy/paste
-    @State private var clipboardVideoReelIds: Set<UUID> = []
-    @State private var clipboardAudioClipIds: Set<UUID> = []
-    @State private var showPasteError = false
-    @State private var pasteErrorMessage = ""
 
     // Marquee selection state
     @State private var isMarqueeSelecting = false
@@ -430,11 +427,6 @@ struct MultiTrackTimelineView: View {
             .sheet(isPresented: $showTimecodeEntryDialog) {
                 timecodeEntryDialogContent
             }
-            .alert("Paste Failed", isPresented: $showPasteError) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(pasteErrorMessage)
-            }
             .alert("Extend Timeline?", isPresented: $showExtendDurationConfirmation) {
                 Button("Cancel", role: .cancel) {
                     pendingSeekFrame = nil
@@ -471,6 +463,9 @@ struct MultiTrackTimelineView: View {
             }
             .onChangeCompat(of: zoomToFitContentRequest) { _ in
                 zoomToFitContent()
+            }
+            .onChangeCompat(of: zoomToFitReelRequest) { _ in
+                zoomToFitReel()
             }
             .onChangeWithPrevious(of: zoomLevel) { oldZoom, newZoom in
                 anchorPlayheadAcrossZoom(from: oldZoom, to: newZoom)
@@ -515,18 +510,6 @@ struct MultiTrackTimelineView: View {
                 guard isTimelineFocused else { return }
                 deselectAll()
             }
-            .onReceive(NotificationCenter.default.publisher(for: .editCut)) { _ in
-                guard isTimelineFocused else { return }
-                cutSelectedItems()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .editCopy)) { _ in
-                guard isTimelineFocused else { return }
-                copySelectedItems()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .editPaste)) { _ in
-                guard isTimelineFocused else { return }
-                pasteItems()
-            }
     }
 
     /// Keyboard navigation handlers.
@@ -534,7 +517,16 @@ struct MultiTrackTimelineView: View {
         bodyWithNotifications
             // Return lives here too now, so every key the timeline claims is
             // declared in one place rather than split across two modifiers.
-            .onTimelineKey(isEnabled: !isEditingText) { key in
+            //
+            // Asked per key, not per body: the timeline is `.focusable()` and an
+            // ancestor's key handler runs BEFORE a descendant text field's
+            // `onSubmit`, so while a lane is being renamed these handlers would
+            // swallow the keys the field needs (Return stopping playback instead
+            // of committing, arrows moving the selection instead of the caret).
+            // Whether a field is being edited is read from the first responder
+            // when the key arrives - a flag captured when the body last ran is
+            // stale once focus moves, and a stopped transport never re-runs it.
+            .onTimelineKey(isEnabled: { !TextEditingFocus.isEditing }) { key in
                 switch key {
                 case .returnKey: playbackEngine.stop()
                 case .escape:    deselectAll()
@@ -545,29 +537,6 @@ struct MultiTrackTimelineView: View {
                 }
                 return true
             }
-    }
-
-    // MARK: - Text Editing Guard
-
-    /// Whether a text field currently has keyboard focus anywhere in the app.
-    ///
-    /// The timeline is `.focusable()` and installs container-level
-    /// `.onKeyPress` handlers for Return, Escape, and the arrow keys. An
-    /// ancestor's key handler runs BEFORE a descendant text field's
-    /// `onSubmit`, so while renaming a lane those handlers swallowed the very
-    /// keys the field needs: Return stopped playback instead of committing the
-    /// name, Escape cleared the selection instead of cancelling the edit, and
-    /// the arrows moved the selection instead of the insertion point.
-    ///
-    /// Reading the first responder covers every text field under the timeline
-    /// without threading editing state through each one - SwiftUI's TextField
-    /// edits via an NSTextView field editor.
-    var isEditingText: Bool {
-        guard let responder = NSApp.keyWindow?.firstResponder else { return false }
-        if let textView = responder as? NSTextView {
-            return textView.isFieldEditor || textView.isEditable
-        }
-        return responder is NSTextField
     }
 
     // MARK: - Delete Selected Items
@@ -800,7 +769,7 @@ struct MultiTrackTimelineView: View {
         // Nothing changed, nothing to undo.
         if timelineManager.timeline != previousTimeline {
             undoManager?.registerUndo(withTarget: timelineManager) { manager in
-                manager.timeline = previousTimeline
+                manager.restoreTimeline(previousTimeline)
             }
             undoManager?.setActionName(editingReelId != nil ? "Move Video Reel" : "Move Audio Clip")
         }
@@ -2733,6 +2702,29 @@ struct MultiTrackTimelineView: View {
     /// scrolling would leave the viewport parked on empty timeline.
     private func zoomToFitContent() {
         guard let content = contentFrameRange() else { return }
+        zoomToFit(content)
+    }
+
+    /// The span of the reel to frame when a project opens without a saved zoom.
+    ///
+    /// The reel under the playhead, else the first reel. A project with no
+    /// picture frames all of its audio instead.
+    private func reelFrameRange() -> (start: Int, end: Int)? {
+        let reel = timeline.videoReel(at: playbackEngine.currentFrame) ?? timeline.sortedVideoReels.first
+        guard let reel, reel.timelineEndFrame > reel.timelineStartFrame else { return contentFrameRange() }
+        return (max(0, reel.timelineStartFrame), reel.timelineEndFrame)
+    }
+
+    /// Zoom and scroll so one reel fills the track area.
+    private func zoomToFitReel() {
+        guard let span = reelFrameRange() else { return }
+        zoomToFit(span)
+    }
+
+    /// Zoom and scroll so `content` spans the track area, with a margin.
+    ///
+    /// - Parameter content: The timeline frames to frame.
+    private func zoomToFit(_ content: (start: Int, end: Int)) {
 
         // Two different widths, and using one for both jobs is what made the
         // first version of this land wrong.
@@ -3004,7 +2996,7 @@ struct MultiTrackTimelineView: View {
     private func registerTimelineUndo(actionName: String) {
         let previousTimeline = timelineManager.timeline
         undoManager?.registerUndo(withTarget: timelineManager) { _ in
-            timelineManager.timeline = previousTimeline
+            timelineManager.restoreTimeline(previousTimeline)
         }
         undoManager?.setActionName(actionName)
     }
@@ -3369,65 +3361,6 @@ struct MultiTrackTimelineView: View {
             selectedAudioLaneId = timeline.audioLanes.first { lane in
                 lane.clips.contains { $0.id == clipId }
             }?.id
-        }
-    }
-
-    /// Cut selected items (copy to clipboard then delete)
-    private func cutSelectedItems() {
-        copySelectedItems()
-        deleteSelectedItem()
-    }
-
-    /// Copy selected items to clipboard
-    private func copySelectedItems() {
-        // Store selected video reel IDs
-        clipboardVideoReelIds = selectedVideoReelIds
-
-        // Store selected audio clip IDs with their lane IDs
-        clipboardAudioClipIds = selectedAudioClipIds
-    }
-
-    /// Paste items from clipboard at playhead position
-    private func pasteItems() {
-        let playheadFrame = playbackEngine.currentFrame
-
-        // Paste video reels
-        for reelId in clipboardVideoReelIds {
-            guard let reel = timeline.videoReels.first(where: { $0.id == reelId }) else { continue }
-            // Create a copy at playhead position
-            Task { @MainActor in
-                do {
-                    _ = try await timelineManager.addVideoReel(
-                        from: reel.sourceURL,
-                        at: playheadFrame,
-                        mediaItemId: reel.mediaItemId
-                    )
-                } catch {
-                    pasteErrorMessage = "Failed to paste video: \(error.localizedDescription)"
-                    showPasteError = true
-                }
-            }
-        }
-
-        // Paste audio clips
-        for clipId in clipboardAudioClipIds {
-            for lane in timeline.audioLanes {
-                guard let clip = lane.clips.first(where: { $0.id == clipId }) else { continue }
-                // Create a copy at playhead position in the same lane
-                Task { @MainActor in
-                    do {
-                        _ = try await timelineManager.addAudioClip(
-                            from: clip.sourceURL,
-                            toLane: lane.id,
-                            at: playheadFrame
-                        )
-                    } catch {
-                        pasteErrorMessage = "Failed to paste audio: \(error.localizedDescription)"
-                        showPasteError = true
-                    }
-                }
-                break
-            }
         }
     }
 
@@ -3906,7 +3839,14 @@ private struct TransportControlsView: View {
             .help("Step back one frame")
             .accessibilityLabel("Step back one frame")
 
-            Button(action: { playbackEngine.togglePlayback() }) {
+            Button(action: {
+                // Space is a window-wide shortcut, so it also arrives while a
+                // name or timecode is being typed; typing must not start playback.
+                // A click on the button always means it.
+                let isKeyPress = NSApp.currentEvent?.type == .keyDown
+                guard !(isKeyPress && TextEditingFocus.isEditing) else { return }
+                playbackEngine.togglePlayback()
+            }) {
                 Image(systemName: playbackEngine.isPlaying ? "pause.fill" : "play.fill")
                     .frame(width: 16, height: 16)
             }

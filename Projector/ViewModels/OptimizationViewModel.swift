@@ -437,6 +437,20 @@ final class OptimizationViewModel: ObservableObject {
                 debugPrint("OptimizationViewModel.startOptimization: cancelled")
                 self.state = .idle
                 self.optimizationStartTime = nil
+            } catch let cancelled as OptimizationCancelledWithResults {
+                // Cancelled, but some files were already written. Keep them: point
+                // the project at what finished instead of leaving it on the
+                // originals with outputs nothing refers to.
+                debugPrint("OptimizationViewModel.startOptimization: cancelled with \(cancelled.result.optimizedCount) finished")
+                await updateReferences(from: cancelled.result)
+                self.result = cancelled.result
+                self.state = .idle
+                self.optimizationStartTime = nil
+            } catch MediaOptimizationError.cancelled {
+                // The user's own cancel is not an error to show.
+                debugPrint("OptimizationViewModel.startOptimization: cancelled before anything finished")
+                self.state = .idle
+                self.optimizationStartTime = nil
             } catch let error as MediaOptimizationError {
                 debugPrint("OptimizationViewModel.startOptimization: MediaOptimizationError - \(error.localizedDescription)")
                 self.state = .error(error.localizedDescription)

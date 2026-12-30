@@ -1,10 +1,23 @@
 # Session State
 
-> **Last Updated**: 2026-10-20
-> **Status**: SHIPPING — sandbox removal, automation mini lane, Lane Level knob
+> **Last Updated**: 2026-12-30
+> **Status**: SHIPPING — QC fixes, on the user's "ship it"; runtime check still owed
 > **Branch**: main
 
 ---
+
+## 2026-12-29 — Full QC audit and fixes (SHIPPED AS 2026.12.30)
+
+- User: "fix everything", after the audit. Report and what was left open: docs/audits/2026-12-29-full-qc-audit.md.
+  Plan: docs/plans/2026-12-29-QC-FIXES-PLAN.md. All three packages implemented and merged.
+- Reported bug: drop-frame MTC into a non-drop project seeked every 50 ms. Now holds; 25/30 into 24 follows by clock address.
+- Tests: 693 passed, 0 failed (PlayerPresentationTests skipped: they go full screen). Release config compiles.
+- clare: FAIL (1 blocker, 5 warnings), all fixed. Second review before shipping: PASS;
+  its one real warning (a cancelled audio start waited for the next interval sync) is fixed and tested.
+- Uncommitted 2026-12-01 work (pre-roll hold, saved zoom) is in the same tree and its A1 freeze is fixed.
+- User works on this Mac: unit-test launches are invisible (DEBUG only, ProjectorApp.swift). Do not run
+  PlayerPresentationTests or ProjectorUITests without asking. xcodebuild needs DEVELOPER_DIR set to Xcode.app.
+- Pending: user's runtime check. The user was told it had not been done and asked to ship.
 
 ## 2026-11-05 — Viewer black after dropping media until playhead moves (SHIPPING)
 

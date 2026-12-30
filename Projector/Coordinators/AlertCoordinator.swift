@@ -154,13 +154,29 @@ final class AlertCoordinator: ObservableObject {
     /// Currently active alert/sheet, if any.
     @Published private(set) var activeAlert: AlertType?
 
-    /// Alerts raised while another was already on screen, oldest first.
+    /// Alerts raised while another was already on screen, oldest first, each with
+    /// the closure to run when it is dismissed.
     ///
     /// Not published: nothing renders the queue, and republishing on every
     /// enqueue would invalidate the whole view tree for state it cannot see.
-    private var pending: [AlertType] = []
+    private var pending: [(alert: AlertType, onDismiss: (() -> Void)?)] = []
+
+    /// Runs when the alert now on screen is dismissed.
+    private var activeOnDismiss: (() -> Void)?
 
     // MARK: - Methods
+
+    /// Whether a Save sheet is on screen or waiting behind another alert.
+    ///
+    /// The Save commands consult this so that a second press, while the first
+    /// sheet is up or still queued, does not stack another behind it.
+    var hasSaveSheetActiveOrQueued: Bool {
+        if case .saveProject? = activeAlert { return true }
+        return pending.contains { entry in
+            if case .saveProject = entry.alert { return true }
+            return false
+        }
+    }
 
     /// Shows an alert or sheet, or queues it if one is already presenting.
     ///
@@ -170,19 +186,27 @@ final class AlertCoordinator: ObservableObject {
     /// extraction happened to finish last and every other offer was destroyed
     /// before it could be seen - silently discarding work they had asked for.
     ///
-    /// - Parameter alert: The alert type to show.
-    func show(_ alert: AlertType) {
+    /// - Parameters:
+    ///   - alert: The alert type to show.
+    ///   - onDismiss: Runs once this alert has been dismissed - however it was
+    ///     closed, including after the action it offered ran. Callers that
+    ///     need to tell "answered" from "cancelled" record the answer first.
+    func show(_ alert: AlertType, onDismiss: (() -> Void)? = nil) {
         guard activeAlert == nil else {
-            pending.append(alert)
+            pending.append((alert, onDismiss))
             return
         }
+        activeOnDismiss = onDismiss
         activeAlert = alert
     }
 
     /// Dismisses the current alert or sheet and presents the next queued one.
     func dismiss() {
+        let finished = activeOnDismiss
+        activeOnDismiss = nil
         activeAlert = nil
         presentNextIfNeeded()
+        finished?()
     }
 
     /// Moves the next queued alert on screen, one runloop turn later.
@@ -195,7 +219,9 @@ final class AlertCoordinator: ObservableObject {
         guard !pending.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.activeAlert == nil, !self.pending.isEmpty else { return }
-            self.activeAlert = self.pending.removeFirst()
+            let next = self.pending.removeFirst()
+            self.activeOnDismiss = next.onDismiss
+            self.activeAlert = next.alert
         }
     }
 }

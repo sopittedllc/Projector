@@ -335,10 +335,20 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
     public func start() async throws {
         do {
             midiLog("Starting MIDI services...")
+            // The one place CoreMIDI reports devices coming and going. The
+            // `NotificationCenter` name this used to observe is MIDIKit's own
+            // internal one and is never posted, so a device connected after
+            // launch did not appear, and a selected one that was unplugged did
+            // not reconnect.
             let manager = MIDIKitIO.MIDIManager(
                 clientName: "Projector",
                 model: "Projector",
-                manufacturer: "Projector"
+                manufacturer: "Projector",
+                notificationHandler: { [weak self] _ in
+                    Task { [weak self] in
+                        await self?.midiSetupDidChange()
+                    }
+                }
             )
 
             try manager.start()
@@ -356,8 +366,6 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
 
             reconnectInput()
             midiLog("Connected to input: \(selectedInputName ?? "none")")
-
-            setupNotificationObservers()
 
             startIdleHeartbeat()
 
@@ -556,7 +564,11 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
     // MARK: - MTC Receiver Setup
 
     /// Sets up the MTC receiver with callbacks wrapped in Task for actor isolation.
-    private func setupMTCReceiver() {
+    ///
+    /// Internal rather than private so a test can build the receiver without
+    /// opening CoreMIDI, and feed it a generated stream through
+    /// ``handleMIDIEvents(_:)``.
+    func setupMTCReceiver() {
         // Capture self weakly for the closure
         // The closure runs on arbitrary threads from MIDIKit
         let directLockHandler = chaseLockHandler
@@ -567,11 +579,11 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
                 lockFrames: lockFramesRequired,
                 dropOutFrames: dropoutFramesAllowed
             )
-        ) { [weak self] timecode, _, _, displayNeedsUpdate in
+        ) { [weak self] timecode, event, _, displayNeedsUpdate in
             // CRITICAL: Wrap in Task to hop to actor context
             // This callback runs on an arbitrary thread from MIDIKit
             Task { [weak self] in
-                await self?.handleMTCTimecode(timecode, displayNeedsUpdate: displayNeedsUpdate)
+                await self?.handleMTCTimecode(timecode, event: event, displayNeedsUpdate: displayNeedsUpdate)
             }
         } stateChanged: { [weak self] state in
             if case let .preSync(predictedLockTime, lockTimecode) = state,
@@ -646,19 +658,45 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
         }
     }
 
-    /// Sets up notification observers for MIDI setup changes.
-    private func setupNotificationObservers() {
-        // Note: NotificationCenter observers need careful handling with actors
-        // We use Task to hop back to actor context
-        NotificationCenter.default.addObserver(
-            forName: .midiKitIOSetupChanged,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            Task { [weak self] in
-                await self?.refreshAvailableInputs()
-            }
+    /// Name of the hardware input currently connected, if any.
+    ///
+    /// Tracked so a setup change can tell whether the selected input still has
+    /// to be connected, without tearing down a connection that is working.
+    private var connectedInputName: String?
+
+    /// Follows a change in the devices CoreMIDI knows about.
+    ///
+    /// Refreshes the list, and connects the selected input if it has appeared
+    /// since it was last connected. A connection that is already carrying
+    /// timecode is left alone - reconnecting drops events.
+    func midiSetupDidChange() async {
+        await refreshAvailableInputs()
+
+        // MIDIKit drops a connection to a source that vanished.
+        if let connected = connectedInputName, !availableInputs.contains(connected) {
+            connectedInputName = nil
         }
+        if Self.shouldReconnect(selected: selectedInputName, available: availableInputs, connected: connectedInputName) {
+            reconnectInput()
+            emitState()
+        }
+    }
+
+    /// Whether the selected input needs connecting.
+    ///
+    /// - Parameters:
+    ///   - selected: The input the user chose, if any.
+    ///   - available: Input names currently offered.
+    ///   - connected: The hardware input connected now, if any.
+    /// - Returns: `true` for a hardware input that is present and not yet
+    ///   connected. The built-in port is always receiving and is never connected.
+    nonisolated static func shouldReconnect(
+        selected: String?,
+        available: [String],
+        connected: String?
+    ) -> Bool {
+        guard let selected, !builtInInputNames.contains(selected) else { return false }
+        return available.contains(selected) && connected != selected
     }
 
     // MARK: - Input Connection
@@ -671,6 +709,7 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
         if let existingConnection = manager.managedInputConnections[Self.inputConnectionTag] {
             existingConnection.removeAllOutputs()
         }
+        connectedInputName = nil
 
         guard let inputName = selectedInputName else { return }
 
@@ -692,6 +731,7 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
         do {
             if let existingConnection = manager.managedInputConnections[Self.inputConnectionTag] {
                 existingConnection.add(outputs: [endpoint])
+                connectedInputName = inputName
                 midiLog("Added MIDI source: \(inputName)")
             } else {
                 try manager.addInputConnection(
@@ -704,6 +744,7 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
                     }
                 )
                 manager.managedInputConnections[Self.inputConnectionTag]?.add(outputs: [endpoint])
+                connectedInputName = inputName
                 midiLog("Connected to MIDI source: \(inputName)")
             }
         } catch {
@@ -718,8 +759,11 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
     /// This method is called from MIDIKit callbacks via Task, ensuring it runs
     /// on the actor's execution context.
     ///
+    /// Internal rather than private so a test can deliver a generated stream
+    /// exactly as the virtual port would.
+    ///
     /// - Parameter events: The MIDI events to process.
-    private func handleMIDIEvents(_ events: [MIDIEvent]) {
+    func handleMIDIEvents(_ events: [MIDIEvent]) {
         for event in events {
             // Feed to MTC receiver for timecode parsing
             mtcReceiver?.midiIn(event: event)
@@ -737,7 +781,11 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
                 // impossible to tell "no quarter-frames" from "not logged".
                 // Count them and report at a readable cadence instead.
                 quarterFrameCount += 1
-                noteIncoming(.timecode)
+                // The signal, not control: whether this stream may drive the
+                // transport depends on its frame rate, which the decoder only
+                // knows once a whole timecode has assembled. See
+                // `handleMTCTimecode`.
+                noteIncoming(.timecode, drivesTransport: false)
                 if quarterFrameCount % 120 == 1 {
                     midiLog("MTC quarter-frames received: \(quarterFrameCount) (rate: \(incomingFrameRate?.stringValue ?? "detecting"))")
                 }
@@ -754,7 +802,14 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
 
     /// Record incoming traffic, preferring timecode over lesser signals so a
     /// DAW sending both clock and MTC reports as timecode.
-    private func noteIncoming(_ signal: IncomingMIDISignal) {
+    ///
+    /// - Parameters:
+    ///   - signal: What arrived.
+    ///   - drivesTransport: Whether this arrival may count as external control.
+    ///     Only timecode that can actually be followed does: a stream at a rate
+    ///     the project cannot follow is shown, but must not lock the user out
+    ///     of their own transport.
+    private func noteIncoming(_ signal: IncomingMIDISignal, drivesTransport: Bool = true) {
         lastIncomingAt = Date()
         let rank: (IncomingMIDISignal) -> Int = { s in
             switch s {
@@ -771,7 +826,7 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
         // tempo but cannot position the playhead, and `.other` is any stray note
         // or SysEx - treating either as control would lock the user out of their
         // own transport whenever a controller sent something incidental.
-        if signal == .timecode {
+        if signal == .timecode, drivesTransport {
             noteExternalControl()
         }
     }
@@ -812,15 +867,30 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
     ///
     /// - Parameters:
     ///   - timecode: The current timecode value.
+    ///   - event: Whether it came from running quarter-frames or a Full Frame.
     ///   - displayNeedsUpdate: Whether the display should be updated.
-    private func handleMTCTimecode(_ timecode: Timecode, displayNeedsUpdate: Bool) {
+    func handleMTCTimecode(_ timecode: Timecode, event: MTCMessageType, displayNeedsUpdate: Bool) {
         // Update last quarter-frame timestamp for jitter/dropout tracking
         lastQFTimestamp = Date()
 
         // Reset dropout counter when we receive data
         dropoutCounter = 0
 
-        noteIncoming(.timecode)
+        // Running timecode drives the transport only if the project can follow
+        // it. A drop-frame stream against a non-drop project is received and
+        // shown - the user needs to see the mismatch - but it names no place on
+        // this timeline, and treating it as control would disable the local
+        // transport for as long as the DAW kept sending.
+        //
+        // Judged from this timecode's own rate rather than from `mtcState`:
+        // the receiver reports state and timecode down two unordered paths, so
+        // the first readings of a mismatched stream can arrive before the state
+        // that says so.
+        //
+        // A Full Frame is a locate, which `handleMTCFullFrame` raises as a
+        // command and notes as control itself.
+        let isFollowable = timecode.frameRate.isCompatible(with: localFrameRate)
+        noteIncoming(.timecode, drivesTransport: event == .quarterFrame && isFollowable)
 
         // Read the rate from the DECODER, not from the delivered Timecode.
         //
@@ -1333,11 +1403,4 @@ public enum MIDISyncError: Error, Sendable {
 
     /// The requested MIDI input was not found.
     case inputNotFound(name: String)
-}
-
-// MARK: - Notification Name Extension
-
-extension Notification.Name {
-    /// Notification posted when MIDI device configuration changes.
-    static let midiKitIOSetupChanged = Notification.Name("MIDIKitIOSetupChangedNotification")
 }

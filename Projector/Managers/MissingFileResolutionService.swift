@@ -177,21 +177,53 @@ final class MissingFileResolutionService: ObservableObject {
             // The located file may be anywhere. It is used as-is for now and
             // `onFileRelinked` brings it into the project, with no prompt - every
             // file in a project is copied into it.
-            // Update the reference
-            switch info.type {
-            case .mediaItem:
-                mediaLibrary.updateItemURL(id: info.id, newURL: newURL)
-            case .videoReel:
-                timelineManager.updateVideoReelURL(id: info.id, newURL: newURL)
-            case .audioClip(let laneId):
-                timelineManager.updateAudioClipURL(clipId: info.id, inLane: laneId, newURL: newURL)
-            }
-            projectDocument.markDirty()
+            relink(path: info.originalPath, to: newURL)
             onFileRelinked?()
         }
 
         // Move to next missing file
         advanceToNextMissingFile()
+    }
+
+    /// Points every reference to a missing path at the file the user located.
+    ///
+    /// One file is usually named several times - the library item, the reel,
+    /// and the reel's audio clips all carry the same path - and each used to be
+    /// reported and relinked on its own, so the user was asked for the same
+    /// file again and again, and a reel could come back with its audio still
+    /// pointing at nothing. Everything that names the path moves together, and
+    /// the entries still waiting for it are dropped from the list.
+    ///
+    /// - Parameters:
+    ///   - path: The path that was missing.
+    ///   - newURL: The file the user chose.
+    func relink(path: String, to newURL: URL) {
+        let missingPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        func names(_ url: URL) -> Bool { url.standardizedFileURL.path == missingPath }
+
+        for item in mediaLibrary.items where names(item.url) {
+            mediaLibrary.updateItemURL(id: item.id, newURL: newURL)
+        }
+        for reel in timelineManager.timeline.videoReels where names(reel.sourceURL) {
+            timelineManager.updateVideoReelURL(id: reel.id, newURL: newURL)
+        }
+        for lane in timelineManager.timeline.audioLanes {
+            for clip in lane.clips where names(clip.sourceURL) {
+                timelineManager.updateAudioClipURL(clipId: clip.id, inLane: lane.id, newURL: newURL)
+            }
+        }
+        projectDocument.markDirty()
+
+        // The rest of the list asks about files that no longer need finding.
+        // The current entry stays (its index is where the walk is); the caller
+        // advances past it.
+        let resolvedIds = Set(missingFiles.enumerated().compactMap { offset, info in
+            offset > currentIndex && URL(fileURLWithPath: info.originalPath).standardizedFileURL.path == missingPath
+                ? info.id : nil
+        })
+        if !resolvedIds.isEmpty {
+            missingFiles.removeAll { resolvedIds.contains($0.id) }
+        }
     }
 
     /// Skip the current missing file by removing it from the project.

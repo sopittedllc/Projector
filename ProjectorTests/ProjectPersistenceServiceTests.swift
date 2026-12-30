@@ -172,6 +172,33 @@ final class ProjectPersistenceServiceTests: XCTestCase {
         XCTAssertEqual(reopened.mediaLibrary.first?.codecName, "Avid DNxHR")
     }
 
+    /// Timeline zoom is saved with the project, without making it dirty.
+    func testTimelineZoomSurvivesReopenWithoutDirtying() throws {
+        let document = ProjectDocument()
+        document.updateUIState { $0.timelineZoom = 0.62 }
+        XCTAssertFalse(document.hasUnsavedChanges, "Zooming is layout, not an edit")
+
+        let reopened = ProjectDocument()
+        try reopened.decode(from: try document.encode())
+
+        XCTAssertEqual(reopened.uiState.timelineZoom, 0.62)
+    }
+
+    /// A project saved before zoom was kept opens with none, so it frames a reel.
+    func testProjectSavedWithoutZoomDecodesWithNone() throws {
+        var state = ProjectUIState.default
+        state.timelineZoom = nil
+        let document = ProjectDocument()
+        document.uiState = state
+        let json = try XCTUnwrap(String(data: try document.encode(), encoding: .utf8))
+        XCTAssertFalse(json.contains("timelineZoom"))
+
+        let reopened = ProjectDocument()
+        try reopened.decode(from: Data(json.utf8))
+
+        XCTAssertNil(reopened.uiState.timelineZoom)
+    }
+
     /// Opening a project is not an edit, even with the app's change hooks wired.
     ///
     /// The app forwards every timeline-manager change into the document, the same

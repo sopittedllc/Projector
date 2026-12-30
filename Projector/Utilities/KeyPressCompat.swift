@@ -30,6 +30,50 @@ enum TimelineKey {
     }
 }
 
+// MARK: - Text Editing Focus
+
+/// Whether the keyboard is currently typing into a text field.
+///
+/// One definition for everything that has to leave typing alone: the timeline's
+/// key handling, the transport's Space, and the Edit menu. It is read from AppKit
+/// at the moment it is asked, never cached - see ``TimelineKeyHandling``.
+enum TextEditingFocus {
+
+    /// Whether `responder` is a text field's field editor or a text view.
+    ///
+    /// SwiftUI's `TextField` edits through an `NSTextView` field editor, so
+    /// looking at the first responder covers every field in the app without
+    /// threading editing state through each one.
+    static func isEditing(_ responder: NSResponder?) -> Bool {
+        guard let responder else { return false }
+        if let textView = responder as? NSTextView {
+            return textView.isFieldEditor || textView.isEditable
+        }
+        return responder is NSTextField
+    }
+
+    /// Whether Edit commands belong to what is in front rather than the timeline,
+    /// although no field of ours is being edited.
+    ///
+    /// Open and save panels draw their fields in another process, so the first
+    /// responder there is not a text view. Neither they, nor a dialog or sheet,
+    /// nor read-only text being copied from, may have a command meant for them
+    /// change the timeline behind.
+    ///
+    /// - Parameters:
+    ///   - responder: The key window's first responder.
+    ///   - window: The key window.
+    ///   - modal: The window of a running modal session, if any.
+    static func ownsEditCommands(_ responder: NSResponder?, in window: NSWindow?, modal: NSWindow?) -> Bool {
+        responder is NSTextView || modal != nil || window is NSSavePanel || window?.sheetParent != nil
+    }
+
+    /// Whether the key window's first responder is editing text, right now.
+    static var isEditing: Bool {
+        isEditing(NSApp.keyWindow?.firstResponder)
+    }
+}
+
 extension View {
     /// Handles the timeline's keys, using SwiftUI's own key handling where it exists.
     ///
@@ -39,12 +83,16 @@ extension View {
     /// monitor, which is the only way to see key presses there.
     ///
     /// - Parameters:
-    ///   - isEnabled: Whether the timeline should act on keys at all. False
-    ///     while a text field is being edited, so typing is never intercepted.
+    ///   - isEnabled: Asked each time a key arrives - not when the view body
+    ///     ran - whether the timeline should act on it. False while a text field
+    ///     is being edited, so typing is never intercepted. A value captured by
+    ///     the body goes stale as soon as focus moves, and a stopped transport
+    ///     re-evaluates nothing to refresh it: typing in a field would then
+    ///     drive the transport until something happened to redraw the view.
     ///   - action: Called with the key. Return `true` if it was handled, which
     ///     stops it going any further.
     func onTimelineKey(
-        isEnabled: Bool,
+        isEnabled: @escaping () -> Bool,
         perform action: @escaping (TimelineKey) -> Bool
     ) -> some View {
         modifier(TimelineKeyHandling(isEnabled: isEnabled, action: action))
@@ -67,7 +115,7 @@ extension View {
 // MARK: - Implementation
 
 private struct TimelineKeyHandling: ViewModifier {
-    let isEnabled: Bool
+    let isEnabled: () -> Bool
     let action: (TimelineKey) -> Bool
 
     @ViewBuilder
@@ -89,7 +137,7 @@ private struct TimelineKeyHandling: ViewModifier {
 
     @available(macOS 14, *)
     private func dispatch(_ key: TimelineKey) -> KeyPress.Result {
-        guard isEnabled else { return .ignored }
+        guard isEnabled() else { return .ignored }
         return action(key) ? .handled : .ignored
     }
 }
@@ -101,7 +149,7 @@ private struct TimelineKeyHandling: ViewModifier {
 /// caller whether each key was wanted. A key the caller does not claim is passed
 /// through untouched, which is what leaves text fields and menu shortcuts alone.
 private struct LegacyKeyMonitor: NSViewRepresentable {
-    let isEnabled: Bool
+    let isEnabled: () -> Bool
     let action: (TimelineKey) -> Bool
 
     func makeNSView(context: Context) -> NSView {
@@ -123,11 +171,11 @@ private struct LegacyKeyMonitor: NSViewRepresentable {
     }
 
     final class Coordinator {
-        var isEnabled: Bool
+        var isEnabled: () -> Bool
         var action: (TimelineKey) -> Bool
         private var monitor: Any?
 
-        init(isEnabled: Bool, action: @escaping (TimelineKey) -> Bool) {
+        init(isEnabled: @escaping () -> Bool, action: @escaping (TimelineKey) -> Bool) {
             self.isEnabled = isEnabled
             self.action = action
         }
@@ -135,7 +183,7 @@ private struct LegacyKeyMonitor: NSViewRepresentable {
         func install() {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, self.isEnabled else { return event }
+                guard let self, self.isEnabled() else { return event }
 
                 // Modified presses belong to menu commands, not to timeline
                 // navigation, so they are never claimed here.
