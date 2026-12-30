@@ -523,3 +523,55 @@ final class SpaceInTextFieldTests: XCTestCase {
         XCTAssertEqual(editor.string, "")
     }
 }
+
+// MARK: - Quitting Behind Sheets
+
+@MainActor
+final class QuitBehindSheetsTests: XCTestCase {
+
+    /// AppKit refuses to quit while a sheet is up, so the action has to wait.
+    func testActionWaitsForTheSheetToGo() async {
+        var looks = 0
+        let done = expectation(description: "ran")
+        SheetClearance.whenClear(isSheetUp: { looks += 1; return looks < 3 }) { done.fulfill() }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(looks, 3)
+    }
+
+    func testActionIsDroppedWhenASheetStays() async throws {
+        var ran = false
+        SheetClearance.whenClear(polls: 2, isSheetUp: { true }) { ran = true }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertFalse(ran)
+    }
+
+    func testDismissAllEmptiesTheQueueAndAnswersEveryone() async throws {
+        let alerts = AlertCoordinator()
+        var answered: [String] = []
+        alerts.show(.error("one")) { answered.append("one") }
+        alerts.show(.error("two")) { answered.append("two") }
+        alerts.dismissAll()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(alerts.activeAlert)
+        XCTAssertEqual(answered, ["one", "two"])
+    }
+
+    func testCloseGuardAsksFirstAndForwardsTheRest() {
+        final class Original: NSObject, NSWindowDelegate {
+            var resized = 0
+            func windowDidResize(_ notification: Notification) { resized += 1 }
+        }
+        let original = Original()
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 50, height: 50),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        var asked = 0
+        let closeGuard = WindowCloseGuard(original: original) { _ in asked += 1; return false }
+        window.delegate = closeGuard
+        XCTAssertFalse(closeGuard.windowShouldClose(window))
+        XCTAssertEqual(asked, 1)
+        window.setContentSize(NSSize(width: 80, height: 80))
+        XCTAssertEqual(original.resized, 1)
+        window.delegate = nil
+    }
+}

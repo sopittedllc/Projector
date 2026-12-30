@@ -89,6 +89,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// the player window rather than the menu.
     private var pinPlayerMenuItem: NSMenuItem?
     private var hasSetupWindowDelegate = false
+
+    /// The close guards in use, kept alive here because a window holds its
+    /// delegate weakly.
+    private let closeGuards = NSMapTable<NSWindow, WindowCloseGuard>.weakToStrongObjects()
     private var activationAttempt = 0
     private let maxActivationAttempts = 6
 
@@ -133,12 +137,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Whether to start a fresh copy of the app once this one has quit.
     ///
-    /// Set before asking the app to terminate, and acted on only in
+    /// Set by ``quit(relaunching:)``, and acted on only in
     /// `applicationWillTerminate`. Launching the replacement *first* and terminating
     /// afterwards leaves two copies running whenever termination does not go through -
     /// most obviously when the unsaved-changes prompt appears, which the user never
     /// sees because the new window is already in front of it.
-    static var shouldRelaunchAfterTermination = false
+    private(set) static var shouldRelaunchAfterTermination = false
+
+    /// Asks the app to quit.
+    ///
+    /// Returns only if the app is staying open - AppKit refused, the user
+    /// cancelled, or a save has to finish first - and then the wish to relaunch is
+    /// withdrawn, so that a later, ordinary quit does not start the app again.
+    ///
+    /// - Parameter relaunching: Whether a fresh copy should start afterwards.
+    static func quit(relaunching: Bool) {
+        shouldRelaunchAfterTermination = relaunching
+        NSApp.terminate(nil)
+        shouldRelaunchAfterTermination = false
+    }
 
     /// How long to wait for the replacement instance to start before quitting anyway.
     private static let relaunchHandoffTimeout: TimeInterval = 10
@@ -241,6 +258,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             debugPrint("AppDelegate: didBecomeActive")
             self?.setupMenus()
             self?.setupWindowDelegate()
+        }
+
+        // Every main window, including one reopened later, asks before it closes.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeMainNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let window = note.object as? NSWindow else { return }
+            self?.guardClosing(of: window)
         }
 
         // Keep the "Lock Player to Foreground" checkmark in step when the pin
@@ -763,7 +790,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             // has to go through the Save sheet first, and cancelling that sheet
             // (or a failed write) must leave the app open with the work in it.
             // Termination is refused now and asked for again from the answer.
-            saveAndContinue { NSApp.terminate(nil) }
+            let relaunching = AppDelegate.shouldRelaunchAfterTermination
+            saveAndContinue { AppDelegate.quit(relaunching: relaunching) }
             return .terminateCancel
 
         case .alertSecondButtonReturn: // Don't Save
@@ -778,6 +806,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     // MARK: - Window Delegate
+
+    /// Makes a main window ask about unsaved changes *before* it closes.
+    ///
+    /// SwiftUI gives its windows a delegate of their own, so `AppDelegate` was
+    /// never asked: the window closed, the app then went to quit, and only that
+    /// raised the question - with no window left to show a Save sheet in, or to
+    /// return to on Cancel.
+    ///
+    /// - Parameter window: Any window; all but the main ones are left alone.
+    private func guardClosing(of window: NSWindow) {
+        guard window.identifier?.rawValue.hasPrefix(Self.mainWindowIdentifierPrefix) == true,
+              !(window.delegate is WindowCloseGuard) else { return }
+        // `setupWindowDelegate` may have made this object the delegate already;
+        // asking it twice would put the question to the user twice.
+        let original = window.delegate is AppDelegate ? nil : window.delegate
+        let closeGuard = WindowCloseGuard(original: original) { [weak self] window in
+            self?.windowShouldClose(window) ?? true
+        }
+        closeGuards.setObject(closeGuard, forKey: window)
+        window.delegate = closeGuard
+    }
+
+    /// How SwiftUI identifies windows of the `WindowGroup` with id "main".
+    private static let mainWindowIdentifierPrefix = "main"
 
     private func setupWindowDelegate() {
         guard !hasSetupWindowDelegate else { return }
@@ -796,6 +848,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             } else if !(window.delegate is AppDelegate) {
                 debugPrint("setupWindowDelegate: leaving window '%@' to its own delegate", window.title)
             }
+
+            guardClosing(of: window)
 
             // Configure for Liquid Glass appearance
             configureWindowForLiquidGlass(window)
@@ -858,6 +912,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return false
 
         case .alertSecondButtonReturn: // Don't Save
+            // Closing the last window quits, which must not ask a second time.
+            AppDelegate.hasUnsavedChanges = false
             return true
 
         case .alertThirdButtonReturn: // Cancel
@@ -870,9 +926,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Saves the project and runs `afterSave` only if the project was saved.
     ///
+    /// The Save sheet answers while it is still on screen, and AppKit refuses to
+    /// quit behind a sheet, so `afterSave` waits for it to have gone.
+    ///
     /// See ``SaveRequest/post(then:)``.
     private func saveAndContinue(_ afterSave: @escaping () -> Void) {
-        SaveRequest.post(then: afterSave)
+        SaveRequest.post {
+            SheetClearance.whenClear(then: afterSave)
+        }
     }
 
     // MARK: - Open File from Finder/Dock
@@ -1116,6 +1177,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         panel.beginSheetModal(for: window) { response in
             if response == .OK, let url = panel.url {
                 NotificationCenter.default.post(name: .videoFileSelected, object: url)
+            }
+        }
+    }
+}
+
+// MARK: - Window Close Guard
+
+/// Stands in front of a window's own delegate to decide whether it may close.
+///
+/// Everything else goes to the original delegate, which SwiftUI relies on.
+final class WindowCloseGuard: NSObject, NSWindowDelegate {
+    private weak var original: NSWindowDelegate?
+    private let mayClose: (NSWindow) -> Bool
+
+    /// - Parameters:
+    ///   - original: The delegate the window had, still sent every message.
+    ///   - mayClose: Asked once the original delegate has agreed to close.
+    init(original: NSWindowDelegate?, mayClose: @escaping (NSWindow) -> Bool) {
+        self.original = original
+        self.mayClose = mayClose
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard original?.windowShouldClose?(sender) ?? true else { return false }
+        return mayClose(sender)
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        super.responds(to: aSelector) || original?.responds(to: aSelector) == true
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        original?.responds(to: aSelector) == true ? original : super.forwardingTarget(for: aSelector)
+    }
+}
+
+// MARK: - Sheet Clearance
+
+/// Waits for sheets to leave the screen before the app is asked to quit.
+///
+/// **AppKit will not terminate an app with a sheet up**: it beeps and refuses,
+/// before `applicationShouldTerminate` is consulted. A sheet that has been
+/// dismissed still counts until its closing animation is over.
+enum SheetClearance {
+    /// Time between looks.
+    static let pollInterval: TimeInterval = 0.05
+
+    /// Looks before giving up, five seconds' worth.
+    static let maxPolls = 100
+
+    /// Whether any window has a sheet attached.
+    static var isSheetUp: Bool { NSApp.windows.contains { !$0.sheets.isEmpty } }
+
+    /// Runs `action` on the main thread once no sheet is up, never immediately.
+    ///
+    /// If one stays up - another question was waiting its turn - the action is
+    /// dropped: the user is being asked something, and quitting would be refused.
+    ///
+    /// - Parameters:
+    ///   - polls: Looks left.
+    ///   - isSheetUp: Whether a sheet is up. Replaced in tests.
+    ///   - action: What to do once clear.
+    static func whenClear(
+        polls: Int = maxPolls,
+        isSheetUp: @escaping () -> Bool = { SheetClearance.isSheetUp },
+        then action: @escaping () -> Void
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + pollInterval) {
+            if !isSheetUp() {
+                action()
+            } else if polls > 1 {
+                whenClear(polls: polls - 1, isSheetUp: isSheetUp, then: action)
+            } else {
+                diagnosticLog(.warning, .app, "A sheet stayed open; quit or close not continued.")
             }
         }
     }

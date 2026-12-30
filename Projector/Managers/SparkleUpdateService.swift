@@ -194,8 +194,8 @@ final class SparkleUpdateService: NSObject, UpdateServiceProtocol {
 
 // MARK: - Relaunch Handoff
 
-/// Carries Sparkle's "now you may install" block from the updater to whoever
-/// clears the way for it.
+/// Carries the step that quits the app - Sparkle's "now you may install" block, or
+/// a plain relaunch - to whoever clears the sheets out of its way.
 ///
 /// Idempotent on purpose: the interface calls ``proceed()`` once its modals are
 /// gone, and a timeout calls it too in case nothing was listening. Whichever
@@ -213,7 +213,7 @@ final class UpdateRelaunchHandoff {
     func proceed() {
         guard let handler = installHandler else { return }
         installHandler = nil
-        diagnosticLog(.info, .app, "Update install proceeding")
+        diagnosticLog(.info, .app, "Modals cleared; relaunch proceeding")
         handler()
     }
 }

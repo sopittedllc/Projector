@@ -291,8 +291,13 @@ final class ProVideoFormatsInstallModel: ObservableObject {
     /// Doing it in that order means the normal unsaved-changes prompt still gets its
     /// say: if the user cancels, nothing is launched and they are left with the one
     /// app they started with.
+    ///
+    /// The button is itself on a sheet, and AppKit refuses to quit behind one, so
+    /// the interface is asked to close its sheets first and quits when they are gone.
     func relaunch() {
-        AppDelegate.shouldRelaunchAfterTermination = true
-        NSApp.terminate(nil)
+        NotificationCenter.default.post(
+            name: .projectorDismissModalsRequested,
+            object: UpdateRelaunchHandoff { AppDelegate.quit(relaunching: true) }
+        )
     }
 }

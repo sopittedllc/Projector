@@ -209,6 +209,17 @@ final class AlertCoordinator: ObservableObject {
         finished?()
     }
 
+    /// Dismisses the current alert or sheet and everything queued behind it.
+    ///
+    /// For when the app is about to quit: the next queued alert would come up in
+    /// place of the one just closed, and AppKit will not quit behind it.
+    func dismissAll() {
+        let dropped = pending
+        pending = []
+        dismiss()
+        dropped.forEach { $0.onDismiss?() }
+    }
+
     /// Moves the next queued alert on screen, one runloop turn later.
     ///
     /// The delay is load-bearing. Clearing and reassigning `activeAlert` in a

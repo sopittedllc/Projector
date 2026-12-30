@@ -428,9 +428,12 @@ struct TimelinePositionControl: View {
         // Follows the playhead the timeline actually draws. This watched
         // `timelineManager.currentFrame`, which only a manual seek ever writes,
         // so the field sat at the timeline start while the playhead moved.
-        .onChangeCompat(of: playbackEngine.currentFrame) { frame in
+        //
+        // Watches the timecode, not the frame: a new start timecode or frame rate
+        // renames the position a parked playhead is already at.
+        .onChangeCompat(of: playheadTimecodeString()) { timecode in
             guard !isPositionFocused else { return }
-            editingPositionText = timelineManager.timeline.config.timecode(at: frame).stringValue()
+            editingPositionText = timecode
         }
         .onAppear {
             editingPositionText = timelineManager.timeline.config
@@ -950,7 +953,9 @@ struct TransparentTextField: NSViewRepresentable {
 
         // Handle focus changes from SwiftUI
         DispatchQueue.main.async {
-            if isFocused && nsView.window?.firstResponder != nsView.currentEditor() {
+            // As it is now, not when this update was queued: the field may have
+            // been left in between, and must not be dragged back into.
+            if context.coordinator.parent.isFocused && nsView.window?.firstResponder != nsView.currentEditor() {
                 nsView.window?.makeFirstResponder(nsView)
             }
         }
@@ -1074,6 +1079,7 @@ private class FocusableTextField: NSTextField {
            movement == NSTextMovement.return.rawValue {
             DispatchQueue.main.async { [weak self] in
                 self?.onReturn?()
+                self?.endEditingAfterReturn()
             }
         }
 
@@ -1081,6 +1087,17 @@ private class FocusableTextField: NSTextField {
         DispatchQueue.main.async { [weak self] in
             self?.onFocusLost?()
         }
+    }
+
+    /// Gives the keyboard back once Return has been handled.
+    ///
+    /// `NSTextField` selects its text again after Return, which makes it first
+    /// responder anew and undoes any resigning done in its action. Left there it
+    /// keeps every key: Space typed into the field instead of starting playback
+    /// until Escape was pressed.
+    private func endEditingAfterReturn() {
+        guard let window, let editor = currentEditor(), window.firstResponder === editor else { return }
+        window.makeFirstResponder(nil)
     }
 
     override func cancelOperation(_ sender: Any?) {

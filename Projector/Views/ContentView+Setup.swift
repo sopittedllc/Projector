@@ -388,8 +388,9 @@ extension ContentView {
 
 extension ContentView {
 
-    /// How many run-loop turns to wait for sheets to finish closing.
-    private static var sheetCloseAttempts: Int { 20 }
+    /// How many times to look for sheets still closing: two seconds' worth, which
+    /// is inside the updater's own limit for clearing the screen.
+    private static var sheetCloseAttempts: Int { 40 }
 
     /// Close anything still modal, then let the update continue.
     ///
@@ -411,8 +412,8 @@ extension ContentView {
     /// does not own, then waits for the sheets to actually be gone - closing one is
     /// animated, and asking to quit mid-animation lands back where we started.
     ///
-    /// - Parameter handoff: Sparkle's permission to continue, or `nil` when the
-    ///   notification came from somewhere else.
+    /// - Parameter handoff: What to do once the sheets are gone: Sparkle's
+    ///   permission to continue, or a relaunch.
     func closeRemainingSheets(then handoff: UpdateRelaunchHandoff?, attempt: Int = 0) {
         if let modal = NSApp.modalWindow {
             NSApp.abortModal()
@@ -427,7 +428,7 @@ extension ContentView {
 
         let remaining = NSApp.windows.reduce(0) { $0 + $1.sheets.count }
         guard remaining == 0 || attempt >= Self.sheetCloseAttempts else {
-            DispatchQueue.main.async {
+            DispatchQueue.main.asyncAfter(deadline: .now() + SheetClearance.pollInterval) {
                 closeRemainingSheets(then: handoff, attempt: attempt + 1)
             }
             return

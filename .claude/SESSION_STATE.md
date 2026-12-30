@@ -1,10 +1,24 @@
 # Session State
 
 > **Last Updated**: 2026-12-30
-> **Status**: SHIPPING — QC fixes, on the user's "ship it"; runtime check still owed
+> **Status**: SHIPPING — 2026.12.30.1 (six follow-up fixes), on the user's "ship it"
 > **Branch**: main
 
 ---
+
+## 2026-12-30 — Hidden whole-app test run after shipping (FIXES UNCOMMITTED)
+
+- User wants this ALWAYS done: run the real app hidden and in the background before shipping or handing over a checklist.
+- Found and fixed, not in 2026.12.30: (1) locate into a gap, wait, play: picture and audio stayed frozen for the pass
+  (older than 2026.12.30); (2) after Return in Position or Start TC, Space typed into the field instead of playing
+  (new in 2026.12.30); (3) Position did not follow a Start TC change while parked (older).
+- Then, from a user report (Relaunch Projector beeped): AppKit refuses to quit behind a sheet. Fixed for (4) Relaunch on the
+  Pro Video Formats sheet, (5) Quit > Save on an untitled project (saved, then did not quit; in 2026.12.30), and (6) closing
+  the window with unsaved changes, which closed first and asked afterwards (older). See `SheetClearance`, `WindowCloseGuard`,
+  `AppDelegate.quit(relaunching:)`, `AlertCoordinator.dismissAll`. clare: PASS, no blockers.
+- The unit suite passes. DAW chase at 5 rates, mismatches, locates, clip starts, save/quit/reopen, editing keys pass in the hidden app.
+- Measured, open: after switching output mid-playback audio can sit up to ~150 ms later than before, under the 200 ms threshold.
+- Not covered: a real DAW over CoreMIDI, MIDI hot-plug, physically unplugging a device, full screen.
 
 ## 2026-12-29 — Full QC audit and fixes (SHIPPED AS 2026.12.30)
 

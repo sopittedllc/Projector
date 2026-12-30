@@ -611,6 +611,32 @@ final class PlaybackEngineChaseTests: XCTestCase {
         24 * (engine.currentPlayer?.currentTime().seconds ?? 0) + Double(reel.timelineStartFrame)
     }
 
+    // MARK: Rolling after a locate
+
+    /// Locate into a gap, wait, play. The locate parks picture; the lock has to release
+    /// it although no reel is under the playhead, or the whole pass stays frozen.
+    func testPlayingFromAGapAfterALocateStartsPictureAndAudio() async throws {
+        let url = try await movie(6)
+        let r = reel(url, start: 480, frames: 144)
+        let clip = try silentClip(start: 490, frames: 96)
+        let engine = makeEngine(Timeline(videoReels: [r], audioLanes: [AudioLane(name: "Sfx", clips: [clip])]))
+        engine.seekToFrame(480)
+        try await ready(engine)
+
+        // Further ahead than a pre-roll is held for.
+        engine.seekToTimecode(engine.timeline.config.timecode(at: 100))
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        lockAt(engine, 100)
+        // Skips the frames a clock started at the locate would be at by now, which
+        // would release the park as motion and hide what is being tested.
+        jump(engine, from: 300, to: 440)
+        try await roll(engine, from: 442, to: 530)
+
+        XCTAssertEqual(engine.currentPlayer?.rate, 1)
+        XCTAssertEqual(picture(engine, r), 530, accuracy: 3)
+        XCTAssertTrue(engine.audioClipIsPlaying(clip.id))
+    }
+
     // MARK: Rolling into a held reel (A1)
 
     /// Timecode that rolls in from further than the pre-roll allows is a gap until it is

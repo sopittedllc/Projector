@@ -1318,6 +1318,15 @@ final class PlaybackEngine: ObservableObject {
                 return
             }
 
+            // Lock is the transport saying it is rolling, which outranks a park
+            // wherever the playhead is. Clearing it only when a loaded reel was
+            // under the playhead left a roll from a gap parked for the whole
+            // pass: locate ahead of a reel, wait, play, and neither picture nor
+            // audio ever started. `releaseParkIfRolling` cannot catch it, since
+            // it counts from the locate and the wait is not motion.
+            isPictureParked = false
+            advancesWhileParked = 0
+
             // Timecode has not reached the reel it is pre-rolling into, and no
             // start was scheduled for it: picture stays on its first frame and
             // `syncToMTC` starts it when timecode arrives. Playing here would
@@ -1352,10 +1361,6 @@ final class PlaybackEngine: ObservableObject {
                     syncTrace("lock: reel not loaded (player=\(currentPlayer == nil ? "nil" : "set")) -> loadReel + start")
                     beginMTCReelLoad(reel)
                 } else if currentPlayer?.rate == 0 {
-                    // Lock is the transport saying it is rolling, which is the
-                    // one thing that outranks a park.
-                    isPictureParked = false
-                    advancesWhileParked = 0
                     // From the pairing when there is one: whatever time has gone
                     // since the lock, `play()` would begin that late, for good.
                     if startPictureProjected(of: reel) {

@@ -291,7 +291,7 @@ struct ContentView: View {
                     audioManager.cleanup()
                 },
                 onDismissModals: { handoff in
-                    alerts.dismiss()
+                    alerts.dismissAll()
                     showBugReport = false
                     showOnboarding = false
                     closeRemainingSheets(then: handoff)
