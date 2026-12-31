@@ -653,6 +653,27 @@ final class QA8Flood: QABase {
     func testC_14k() async throws { try await run("14,000 a second", perSecond: 14000) }
 }
 
+/// Timecode at 24, with one locate somewhere in it, sent as a DAW would.
+///
+/// Never from the main thread: MIDI does not arrive there, and any pause of the main
+/// thread (macOS saving a snapshot of the window takes 130 ms) would stop the timecode
+/// itself, which the app is right to treat as a dropout.
+final class QARoll: @unchecked Sendable {
+    @MainActor private(set) var done = false
+    let start = Date()
+    init(_ actor: MIDISyncActor, from frame: Int, quarterFrames: Int, locate: (at: Int, bytes: [UInt8])? = nil) {
+        Task.detached { [self] in
+            for q in 0..<quarterFrames {
+                let wait = Double(q) / 96 - Date().timeIntervalSince(start)
+                if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1e9)) }
+                await actor.handleMIDIEvents([QA7Race.qfs(frame + q / 8 * 2, fps: 24, rate: 0)[q % 8]])
+                if let locate, q == locate.at { await actor.handleMIDIEvents([try! MIDIEvent.sysEx7(rawBytes: locate.bytes)]) }
+            }
+            await MainActor.run { done = true }
+        }
+    }
+}
+
 /// A locate marked 25 fps in the middle of a 24 fps session.
 @MainActor
 final class QA9Stray25: QABase {
@@ -662,13 +683,12 @@ final class QA9Stray25: QABase {
             func locate() async { await a.handleMIDIEvents([try! MIDIEvent.sysEx7(rawBytes: [0xF0, 0x7F, 0x7F, 0x01, 0x01, 0x21, 0, 20, 12, 0xF7])]) }
             if !mid { await locate(); try await nap(0.5)
                 qaLog("25-marked locate, stopped: playhead \(e.currentFrame) (wanted about 491), readout \(vm.incomingFrameRate.map { String(describing: $0) } ?? "-")") }
-            let t0 = Date(); var rates: [String] = [], worst = 0.0, final = 99.0
-            for q in 0..<576 {
-                let w = Double(q) / 96 - Date().timeIntervalSince(t0); if w > 0 { try await nap(w) }
-                await a.handleMIDIEvents([QA7Race.qfs(86400 + 492 + q / 8 * 2, fps: 24, rate: 0)[q % 8]])
-                if mid, q == 288 { await a.handleMIDIEvents([try! MIDIEvent.sysEx7(rawBytes: [0xF0, 0x7F, 0x7F, 0x01, 0x01, 0x21, 0, 23, 12, 0xF7])]) }
+            var rates: [String] = [], worst = 0.0, final = 99.0
+            let roll = QARoll(a, from: 86400 + 492, quarterFrames: 576, locate: mid ? (288, [0xF0, 0x7F, 0x7F, 0x01, 0x01, 0x21, 0, 23, 12, 0xF7]) : nil)
+            while !roll.done {
+                try await nap(0.01); if roll.done { break }
                 let r = vm.incomingFrameRate.map { String(describing: $0) } ?? "-"; if rates.last != r { rates.append(r) }
-                let t = Date().timeIntervalSince(t0); if t > 1.5 { final = abs((e.currentPlayer?.currentTime().seconds ?? 0) * 24 - 492 - t * 24); worst = max(worst, final) }
+                let t = Date().timeIntervalSince(roll.start); if t > 1.5 { final = abs((e.currentPlayer?.currentTime().seconds ?? 0) * 24 - 492 - t * 24); worst = max(worst, final) }
             }
             qaLog("rolling at 24 after a 25-marked locate \(when): readout \(rates), picture off by at most \(String(format: "%.1f", worst)) frames")
             XCTAssertLessThan(final, QALimit.settledPictureFrames, "after a locate \(when)"); XCTAssertEqual(rates.last, "24", when)
@@ -683,12 +703,11 @@ final class QA10MidRoll: QABase {
     func testMid() async throws {
         _ = try await project(.fps24, reelAt: 0); let a = v.midiSyncActor
         for (name, hr, off) in [("24-marked, same place", UInt8(0x01), 0), ("25-marked, same place", 0x21, 0), ("24-marked, 1 s back", 0x01, -1)] {
-            let t0 = Date(); var final = 99.0, bad = 0.0, worst = 0.0, seen = 0.0, stopped = 0.0
-            for q in 0..<768 {
-                let w = Double(q) / 96 - Date().timeIntervalSince(t0); if w > 0 { try await nap(w) }
-                await a.handleMIDIEvents([QA7Race.qfs(86400 + 492 + q / 8 * 2, fps: 24, rate: 0)[q % 8]])
-                if q == 288 { await a.handleMIDIEvents([try! MIDIEvent.sysEx7(rawBytes: [0xF0, 0x7F, 0x7F, 0x01, 0x01, hr, 0, UInt8(23 + off), 12, 0xF7])]) }
-                let t = Date().timeIntervalSince(t0); if t > 1.5 {
+            var final = 99.0, bad = 0.0, worst = 0.0, seen = 0.0, stopped = 0.0
+            let roll = QARoll(a, from: 86400 + 492, quarterFrames: 768, locate: (288, [0xF0, 0x7F, 0x7F, 0x01, 0x01, hr, 0, UInt8(23 + off), 12, 0xF7]))
+            while !roll.done {
+                try await nap(0.01); if roll.done { break }
+                let t = Date().timeIntervalSince(roll.start); if t > 1.5 {
                     let err = abs((e.currentPlayer?.currentTime().seconds ?? 0) * 24 - 492 - t * 24); worst = max(worst, err); final = err
                     if err > 1 { bad += t - seen }; if e.currentPlayer?.rate == 0 { stopped += t - seen } }
                 seen = t

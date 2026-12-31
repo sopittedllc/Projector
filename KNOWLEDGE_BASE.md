@@ -2835,6 +2835,8 @@ VStack { ... }
   `~/Library/Application Support/Projector Release/releases/<version>/dSYMs`.
 - **Do not run a second build with the app's own bundle ID beside a running copy.** `ScopedBookmarkAgent` rejects the
   running one (-67034) and every drop fails with "The file couldn't be opened". QA builds use `com.projector.qa`.
+- **Send test MIDI from off the main thread.** It arrives that way in life. A test that sent it from the main thread
+  stopped its own timecode whenever macOS saved a window snapshot, and looked like an intermittent playback fault.
 - **Two builds is a trap.** More than one "still broken" report came from opening an old copy. Check the version first.
 
 ---
