@@ -3013,6 +3013,14 @@ final class PlaybackEngine: ObservableObject {
 
     // MARK: Clip starts
 
+    #if PROJECTOR_QA
+    /// The clip's player node, for the hidden-app tests to tap.
+    func qaPlayer(_ id: UUID) -> AVAudioPlayerNode? { audioPlayers[id]?.player }
+
+    /// Mutes the engine for the hidden-app tests.
+    func qaSilence() { audioEngine.mainMixerNode.outputVolume = 0 }
+    #endif
+
     /// Whether the clip's player is playing. A test seam.
     func audioClipIsPlaying(_ id: UUID) -> Bool {
         audioPlayers[id]?.player.isPlaying ?? false

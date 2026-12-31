@@ -268,6 +268,9 @@ struct AudioLaneView: View {
         }
         .frame(width: TimelineLayout.headerWidth, height: laneHeight)
         .background(TimelineHeaderColumnBackground())
+        #if PROJECTOR_QA
+        .onReceive(NotificationCenter.default.publisher(for: QA.renameLane)) { _ in startNameEdit() }
+        #endif
     }
 
 

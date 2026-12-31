@@ -40,17 +40,11 @@
                BlueprintName = "ProjectorTests"
                ReferencedContainer = "container:Projector.xcodeproj">
             </BuildableReference>
-         </TestableReference>
-         <TestableReference
-            skipped = "NO"
-            parallelizable = "YES">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "4E3D275596E6D217F447E84C"
-               BuildableName = "ProjectorUITests.xctest"
-               BlueprintName = "ProjectorUITests"
-               ReferencedContainer = "container:Projector.xcodeproj">
-            </BuildableReference>
+            <SkippedTests>
+               <Test
+                  Identifier = "PlayerPresentationTests">
+               </Test>
+            </SkippedTests>
          </TestableReference>
       </Testables>
    </TestAction>

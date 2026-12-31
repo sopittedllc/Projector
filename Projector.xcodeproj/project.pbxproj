@@ -182,6 +182,9 @@
 		MCP003NOTE000000000002 /* MediaCopyStatusNote.swift in Sources */ = {isa = PBXBuildFile; fileRef = MCP003NOTE000000000001 /* MediaCopyStatusNote.swift */; };
 		MCP004PREP000000000002 /* PrepareMediaButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = MCP004PREP000000000001 /* PrepareMediaButton.swift */; };
 		MCP005TESTS00000000002 /* ProjectMediaCopyInTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MCP005TESTS00000000001 /* ProjectMediaCopyInTests.swift */; };
+		QAHOOKS00000002 /* QAHooks.swift in Sources */ = {isa = PBXBuildFile; fileRef = QAHOOKS00000001 /* QAHooks.swift */; };
+		SELFCHECK000002 /* SelfCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = SELFCHECK000001 /* SelfCheck.swift */; };
+		QAHIDDEN0000002 /* HiddenAppTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = QAHIDDEN0000001 /* HiddenAppTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -401,6 +404,9 @@
 		MCP003NOTE000000000001 /* MediaCopyStatusNote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaCopyStatusNote.swift; sourceTree = "<group>"; };
 		MCP004PREP000000000001 /* PrepareMediaButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrepareMediaButton.swift; sourceTree = "<group>"; };
 		MCP005TESTS00000000001 /* ProjectMediaCopyInTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectMediaCopyInTests.swift; sourceTree = "<group>"; };
+		QAHOOKS00000001 /* QAHooks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QAHooks.swift; sourceTree = "<group>"; };
+		SELFCHECK000001 /* SelfCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelfCheck.swift; sourceTree = "<group>"; };
+		QAHIDDEN0000001 /* HiddenAppTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HiddenAppTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -470,6 +476,7 @@
 				B1294F542F7C9F1600783FA8 /* IntegrationTests.swift */,
 				B1294F552F7C9F1600783FA8 /* MIDISyncActorTests.swift */,
 				B1294F562F7C9F1600783FA8 /* PlaybackEngineTests.swift */,
+				QAHIDDEN0000001 /* HiddenAppTests.swift */,
 				B1294F572F7C9F1600783FA8 /* TimelineActorTests.swift */,
 				B1294F582F7C9F1600783FA8 /* TimelineManagerTests.swift */,
 				PKG2DATASAFETY00000001 /* ProjectDataSafetyTests.swift */,
@@ -727,6 +734,8 @@
 				KPC001COMPAT00001 /* KeyPressCompat.swift */,
 				DEBUGLOG00000001 /* DebugLog.swift */,
 				TIMECODEENTRY0001 /* TimecodeEntry.swift */,
+				SELFCHECK000001 /* SelfCheck.swift */,
+				QAHOOKS00000001 /* QAHooks.swift */,
 				TCFRNEAREST00001 /* TimecodeFrameRate+Nearest.swift */,
 				STEMGROUP0000001 /* AudioStemGrouping.swift */,
 				TCLESSRPT0000001 /* ImportHoldBackReport.swift */,
@@ -976,6 +985,7 @@
 				PVFC0000000000000000000: /* VideoCodecSupportTests.swift in Sources */,
 				B1294F5A2F7C9F1600783FA8 /* TransportActorTests.swift in Sources */,
 				B1294F5B2F7C9F1600783FA8 /* PlaybackEngineTests.swift in Sources */,
+				QAHIDDEN0000002 /* HiddenAppTests.swift in Sources */,
 				B1294F5C2F7C9F1600783FA8 /* TimelineManagerTests.swift in Sources */,
 				PKG2DATASAFETY00000002 /* ProjectDataSafetyTests.swift in Sources */,
 				HPS001SPLITTEST0002 /* HardPannedSplitTests.swift in Sources */,
@@ -1063,6 +1073,8 @@
 		BRVW01VIEW00000002 /* BugReportView.swift in Sources */,
 		DEBUGLOG00000002 /* DebugLog.swift in Sources */,
 		TIMECODEENTRY0002 /* TimecodeEntry.swift in Sources */,
+				SELFCHECK000002 /* SelfCheck.swift in Sources */,
+				QAHOOKS00000002 /* QAHooks.swift in Sources */,
 		TCFRNEAREST00002 /* TimecodeFrameRate+Nearest.swift in Sources */,
 		STEMGROUP0000002 /* AudioStemGrouping.swift in Sources */,
 		TCLESSRPT0000002 /* ImportHoldBackReport.swift in Sources */,
@@ -1262,10 +1274,12 @@
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
+				PROJECTOR_BUNDLE_ID = com.projector.app;
+				PROJECTOR_EXECUTABLE = Projector;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = macosx;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(PROJECTOR_QA_CONDITION) $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = Debug;
@@ -1321,6 +1335,8 @@
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
+				PROJECTOR_BUNDLE_ID = com.projector.app;
+				PROJECTOR_EXECUTABLE = Projector;
 				SDKROOT = macosx;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -1350,7 +1366,8 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 1.4;
-				PRODUCT_BUNDLE_IDENTIFIER = com.projector.app;
+				EXECUTABLE_NAME = "$(PROJECTOR_EXECUTABLE)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PROJECTOR_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = targeted;
@@ -1381,7 +1398,8 @@
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 1.4;
-				PRODUCT_BUNDLE_IDENTIFIER = com.projector.app;
+				EXECUTABLE_NAME = "$(PROJECTOR_EXECUTABLE)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PROJECTOR_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = targeted;
@@ -1411,7 +1429,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MARKETING_VERSION = 1.4;
-				PRODUCT_BUNDLE_IDENTIFIER = com.projector.app.ProjectorQuickLook;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PROJECTOR_BUNDLE_ID).ProjectorQuickLook";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -1445,7 +1463,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MARKETING_VERSION = 1.4;
-				PRODUCT_BUNDLE_IDENTIFIER = com.projector.app.ProjectorQuickLook;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PROJECTOR_BUNDLE_ID).ProjectorQuickLook";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -1477,7 +1495,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_STRICT_CONCURRENCY = targeted;
 				SWIFT_VERSION = 5.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Projector.app/Contents/MacOS/Projector";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Projector.app/Contents/MacOS/$(PROJECTOR_EXECUTABLE)";
 			};
 			name = Debug;
 		};
@@ -1499,7 +1517,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_STRICT_CONCURRENCY = targeted;
 				SWIFT_VERSION = 5.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Projector.app/Contents/MacOS/Projector";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Projector.app/Contents/MacOS/$(PROJECTOR_EXECUTABLE)";
 			};
 			name = Release;
 		};

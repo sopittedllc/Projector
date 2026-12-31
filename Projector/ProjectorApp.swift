@@ -9,7 +9,6 @@ extension UTType {
     }
 }
 
-@main
 struct ProjectorApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
@@ -21,6 +20,9 @@ struct ProjectorApp: App {
     private static let anyExternalEvent: Set<String> = ["*"]
 
     init() {
+        #if PROJECTOR_QA
+        QA.install()
+        #endif
         // Before any view or setting reads defaults: the first unsandboxed
         // launch would otherwise start from a stale or empty preferences file.
         SandboxContainerMigration.migrateIfNeeded()
@@ -178,6 +180,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// takes focus, and its main window is made invisible as soon as it exists.
     /// Windows a test creates itself are left alone.
     func applicationWillFinishLaunching(_ notification: Notification) {
+        #if PROJECTOR_QA
+        QA.delegate = self
+        #endif
         guard Self.isHostingUnitTests else { return }
         NSApp.setActivationPolicy(.accessory)
         testWindowObserver = NotificationCenter.default.addObserver(

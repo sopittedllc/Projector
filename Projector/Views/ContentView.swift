@@ -328,6 +328,9 @@ struct ContentView: View {
             }
         }
         .onAppear {
+            #if PROJECTOR_QA
+            QA.view = self
+            #endif
             setupMIDICallbacks()
             setupAudioCallback()
             setupSystemSleepCallbacks()

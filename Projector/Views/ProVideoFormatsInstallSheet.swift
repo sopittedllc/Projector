@@ -185,7 +185,12 @@ final class ProVideoFormatsInstallModel: ObservableObject {
         case failed(String)
     }
 
+    #if PROJECTOR_QA
+    /// The hidden-app tests start at the step that offers Relaunch.
+    @Published private(set) var state: State = QA.on ? .awaitingInstaller : .idle
+    #else
     @Published private(set) var state: State = .idle
+    #endif
 
     private let installer = ProVideoFormatsInstaller()
     private var task: Task<Void, Never>?

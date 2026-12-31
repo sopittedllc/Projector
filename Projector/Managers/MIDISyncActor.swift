@@ -335,6 +335,12 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
     public func start() async throws {
         do {
             midiLog("Starting MIDI services...")
+            #if PROJECTOR_QA
+            // No CoreMIDI client, so the DAWs on this Mac never see the test copy.
+            setupMTCReceiver()
+            startIdleHeartbeat()
+            return
+            #else
             // The one place CoreMIDI reports devices coming and going. The
             // `NotificationCenter` name this used to observe is MIDIKit's own
             // internal one and is never posted, so a device connected after
@@ -370,6 +376,7 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
             startIdleHeartbeat()
 
             midiLog("MIDISyncActor started successfully")
+            #endif
         } catch {
             midiLog("Failed to start MIDI services: \(error)")
             throw MIDISyncError.startupFailed(underlyingError: error)
