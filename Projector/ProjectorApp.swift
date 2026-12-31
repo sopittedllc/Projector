@@ -186,8 +186,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard Self.isHostingUnitTests else { return }
         #if PROJECTOR_QA
         // When the app in front is closed, macOS activates another that has windows, and
-        // invisible ones count. `.accessory` can be chosen; this cannot.
-        NSApp.setActivationPolicy(.prohibited)
+        // invisible ones count. `.accessory` can be chosen, `.prohibited` cannot, but it
+        // breaks sheets. The hidden app needs those, and keeps its windows at the back.
+        NSApp.setActivationPolicy(QA.on ? .accessory : .prohibited)
         #else
         NSApp.setActivationPolicy(.accessory)
         #endif
