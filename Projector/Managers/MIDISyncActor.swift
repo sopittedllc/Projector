@@ -776,7 +776,8 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
             case .universalSysEx7(let universalSysEx):
                 midiLog("UniversalSysEx7: type=\(universalSysEx.universalType), subID1=\(universalSysEx.subID1), subID2=\(universalSysEx.subID2)")
                 handleUniversalSysEx(universalSysEx)
-            case .timecodeQuarterFrame:
+            case .timecodeQuarterFrame(let quarterFrame):
+                noteRunningRate(dataByte: quarterFrame.dataByte.uInt8Value)
                 // Individually far too noisy to log, but silence made it
                 // impossible to tell "no quarter-frames" from "not logged".
                 // Count them and report at a readable cadence instead.
@@ -795,10 +796,92 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
                 noteIncoming(.beatClock)
             default:
                 noteIncoming(.other)
-                midiLog("Other event: \(event)")
+                noteUnrelatedEvent(event)
             }
         }
     }
+
+    /// The rate running timecode was last marked with.
+    ///
+    /// Kept when timecode stops: a locate from the stopped transport belongs to
+    /// the same session.
+    private var runningMTCRate: MTCFrameRate?
+
+    /// The rate the last disagreeing locate was marked with, so it is logged once.
+    private var loggedLocateRate: MTCFrameRate?
+
+    /// Reads the rate out of a quarter-frame, which one piece in eight carries.
+    ///
+    /// - Parameter dataByte: The message's data: `0nnndddd`, and `0111 0rrh`
+    ///   for the piece with the rate.
+    private func noteRunningRate(dataByte: UInt8) {
+        guard dataByte >> 4 == Self.ratePiece else { return }
+        guard let rate = MTCFrameRate((dataByte >> 1) & 0x03), rate != runningMTCRate else { return }
+        runningMTCRate = rate
+        loggedLocateRate = nil
+    }
+
+    /// The quarter-frame piece that carries the frame rate.
+    private static let ratePiece: UInt8 = 7
+
+    /// Logs a locate marked with another rate than the timecode it belongs to.
+    ///
+    /// - Parameters:
+    ///   - rateBits: The two rate bits of the Full Frame.
+    ///   - timecode: Where it located to.
+    private func noteLocateRate(_ rateBits: UInt8, at timecode: Timecode) {
+        guard let marked = MTCFrameRate(rateBits), let running = runningMTCRate,
+              marked != running else { return }
+        guard marked != loggedLocateRate else { return }
+        loggedLocateRate = marked
+        diagnosticLog(
+            .warning, .midi,
+            "Locate to \(timecode.stringValue()) is marked \(marked.directEquivalentFrameRate.stringValue), "
+            + "but timecode has been running at \(running.directEquivalentFrameRate.stringValue)."
+        )
+    }
+
+    /// When the current count of unrelated events began.
+    private var unrelatedWindowStart = Date.distantPast
+
+    /// Unrelated events counted since ``unrelatedWindowStart``.
+    private var unrelatedEventCount = 0
+
+    /// When heavy unrelated traffic was last logged.
+    private var lastUnrelatedReport = Date.distantPast
+
+    /// Counts MIDI that is neither timecode nor control, and logs a flood of it.
+    ///
+    /// Counted rather than logged one by one: a DAW with a track routed to this
+    /// port can send thousands a second, and a line for each hid what mattered.
+    ///
+    /// - Parameter event: The event, named in the report as an example.
+    private func noteUnrelatedEvent(_ event: MIDIEvent) {
+        let now = Date()
+        if now.timeIntervalSince(unrelatedWindowStart) >= Self.unrelatedWindow {
+            unrelatedWindowStart = now
+            unrelatedEventCount = 0
+        }
+        unrelatedEventCount += 1
+        guard unrelatedEventCount == Self.unrelatedFloodCount,
+              now.timeIntervalSince(lastUnrelatedReport) >= Self.unrelatedReportInterval else { return }
+        lastUnrelatedReport = now
+        diagnosticLog(
+            .warning, .midi,
+            "Over \(Self.unrelatedFloodCount) MIDI events a second that are not timecode, such as \(event). "
+            + "Something besides timecode is routed to this input."
+        )
+    }
+
+    /// Seconds over which unrelated events are counted.
+    private static let unrelatedWindow: TimeInterval = 1
+
+    /// Unrelated events within the window that count as a flood. Well above
+    /// a controller being played.
+    private static let unrelatedFloodCount = 500
+
+    /// Shortest time between two reports of a flood.
+    private static let unrelatedReportInterval: TimeInterval = 30
 
     /// Record incoming traffic, preferring timecode over lesser signals so a
     /// DAW sending both clock and MTC reports as timecode.
@@ -899,10 +982,20 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
         // made the readout oscillate between 24 and 25 while Cubase held a
         // steady rate. `MTCReceiver.mtcFrameRate` is the rate decoded from the
         // quarter-frame stream itself: what the sender is actually running at.
-        let decoded = mtcReceiver?.mtcFrameRate.reportedRate(forProject: localFrameRate)
+        //
+        // And from running timecode only, once there has been any. The decoder
+        // also takes the rate a Full Frame is marked with, so one locate marked
+        // 25 turned the readout to a mismatch in the middle of a 24 session.
+        let decoded = (runningMTCRate ?? mtcReceiver?.mtcFrameRate)?.reportedRate(forProject: localFrameRate)
         if incomingFrameRate != decoded {
             incomingFrameRate = decoded
-            midiLog("Incoming MTC frame rate: \(decoded?.stringValue ?? "unknown") (project: \(localFrameRate.stringValue))")
+            if let decoded {
+                diagnosticLog(
+                    decoded == localFrameRate ? .info : .warning, .midi,
+                    "MTC rate \(decoded.stringValue) (project \(localFrameRate.stringValue)) "
+                    + "from \(runningMTCRate == nil ? "a locate" : "running timecode") at \(timecode.stringValue())"
+                )
+            }
         }
 
         if displayNeedsUpdate {
@@ -1068,6 +1161,7 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
             .components(h: hours, m: minutes, s: seconds, f: frames),
             at: frameRate
         ) {
+            noteLocateRate(frameRateBits, at: timecode)
             mtcTimecode = timecode
             // Emits for us, with the timecode above already in place.
             handleMMCCommand(.locate(timecode))
@@ -1097,6 +1191,7 @@ public actor MIDISyncActor: MIDISyncServiceProtocol {
             .components(h: hours, m: minutes, s: seconds, f: frames),
             at: frameRate
         ) {
+            noteLocateRate(frameRateBits, at: timecode)
             mtcTimecode = timecode
             handleMMCCommand(.locate(timecode))
         }

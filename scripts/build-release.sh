@@ -498,6 +498,19 @@ else
     fi
 fi
 
+# Leave one copy of the app on this Mac
+#
+# Last, because the export folder is the source for the install and the DMG. Only
+# when this build is the one installed: otherwise the export may be the newest
+# copy there is.
+echo ""
+if [ "${INSTALLED}" -eq 1 ]; then
+    "${SCRIPTS_DIR}/trash-old-copies.sh" \
+        || echo "[copies] WARNING: an old copy is still on this Mac - see above."
+else
+    echo "[copies] Skipped: this build was not installed, so nothing was trashed."
+fi
+
 # Done
 echo ""
 echo "========================================"

@@ -91,8 +91,10 @@ between steps:
    Dropbox copy. Both, not one of them.
 5. **Publish the appcast** so installed copies are offered the update.
 6. **Replace `/Applications/Projector.app`** with the new build.
+7. **Trash every other copy of the app** on this Mac (`scripts/trash-old-copies.sh`),
+   so Spotlight can only open the one that just shipped.
 
-Steps 3-6 are all `build-release.sh`; it is one command and it prints what it
+Steps 3-7 are all `build-release.sh`; it is one command and it prints what it
 skipped. **Read that output and report anything it skipped** — a release that
 did not reach the feed, the release page or a mirror is a release nobody gets, and
 the script warns rather than failing so the parts that did work are kept.

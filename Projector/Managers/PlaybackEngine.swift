@@ -267,6 +267,40 @@ final class PlaybackEngine: ObservableObject {
     /// like.
     private var advancesWhileParked = 0
 
+    /// Timecode seen moving in real time while picture is parked.
+    ///
+    /// Kept apart from the parked frame: a transport can locate in one place
+    /// and roll on in another, and measuring its motion only from the locate
+    /// meant such a pass was never believed - picture stayed frozen until the
+    /// DAW stopped.
+    private struct RollEvidence {
+        /// The first reading of the run.
+        let first: ClockPairing
+        /// The reading that arrived with the least delay, which is the best
+        /// statement of where the transport is.
+        var best: ClockPairing
+        /// The newest frame reported.
+        var latestFrame: Int
+    }
+
+    /// The current run of real-time readings, if picture is parked. See ``RollEvidence``.
+    private var rollEvidence: RollEvidence?
+
+    /// The chase pairing picture was running to when it was parked.
+    ///
+    /// Exact where ``RollEvidence`` is good to about a frame, so it is used
+    /// again if the transport turns out never to have moved.
+    private var pairingBeforePark: ClockPairing?
+
+    /// How far, in frames, the evidence may sit from ``pairingBeforePark`` for
+    /// that to still describe the transport.
+    private static let unmovedTransportFrames = 2.5
+
+    /// How far, in frames, a run of readings may stray from real time and still
+    /// be a transport rolling. Wide enough for readings two frames apart that
+    /// arrive late, and tight enough that a slow jog is not taken for one.
+    private static let rollEvidenceToleranceFrames = 2.5
+
     /// How many consecutive advancing updates release a park.
     private static let advancesToUnpark = 2
 
@@ -518,7 +552,7 @@ final class PlaybackEngine: ObservableObject {
     private var displayLink: CVDisplayLink?
 
     /// Current reel ID being played
-    private var currentReelId: UUID?
+    private(set) var currentReelId: UUID?
 
     /// Where the reel in ``offlineReelName`` was looked for.
     ///
@@ -1311,7 +1345,7 @@ final class PlaybackEngine: ObservableObject {
                     // outranks a park here exactly as it does on the unarmed
                     // path below. Late, but not waiting on the unpark dwell.
                     syncTrace("lock confirmed; releasing park")
-                    unparkPicture()
+                    unparkPicture(at: nil, reportedFrame: currentFrame)
                 } else {
                     syncTrace("lock confirmed; media already armed")
                 }
@@ -1735,12 +1769,14 @@ final class PlaybackEngine: ObservableObject {
         if isPictureParked, parkedAtFrame == frame {
             return
         }
+        if !isPictureParked { pairingBeforePark = chasePairing }
         invalidateChasePairing()
         isPictureParked = true
         parkedAtFrame = frame
         parkedAt = Date()
         cancelPrerollStart()
         advancesWhileParked = 0
+        rollEvidence = nil
 
         if let player = currentPlayer, player.rate != 0 {
             syncTrace("PARK at \(frame) (\(reason))")
@@ -1757,11 +1793,16 @@ final class PlaybackEngine: ObservableObject {
     /// draining its pre-stop position produces exactly one, and acting on it is
     /// what restarted picture behind a stop.
     ///
+    /// A transport that located here and rolls somewhere else is believed too,
+    /// once the locate has lost its authority and timecode has kept real time
+    /// for a whole dwell of its own.
+    ///
     /// - Parameter frame: The frame the newest timecode reports.
     private func releaseParkIfRolling(reportedFrame frame: Int) {
         guard isPictureParked else { return }
 
         let elapsed = Date().timeIntervalSince(parkedAt)
+        let runLength = noteRollEvidence(frame: frame)
 
         // Let the drain finish before believing anything it says.
         guard elapsed >= Self.parkDwellBeforeUnpark else { return }
@@ -1776,7 +1817,10 @@ final class PlaybackEngine: ObservableObject {
             framesPerSecond: timeline.config.frameRate.fps
         )
 
-        guard isRolling else {
+        let isRollingElsewhere = elapsed >= Self.locateAuthorityWindow
+            && runLength >= Self.parkDwellBeforeUnpark
+
+        guard isRolling || isRollingElsewhere else {
             advancesWhileParked = 0
             return
         }
@@ -1785,16 +1829,66 @@ final class PlaybackEngine: ObservableObject {
         guard advancesWhileParked >= Self.advancesToUnpark else { return }
 
         syncTrace("UNPARK: timecode advancing (\(Int(advanced)) frames in \(Int(elapsed * 1000))ms)")
-        unparkPicture()
+        unparkPicture(at: rollEvidence?.best, reportedFrame: frame)
+    }
+
+    /// Adds a reading to the run of real-time ones, or starts a new run with it.
+    ///
+    /// - Parameter frame: The frame the newest timecode reports.
+    /// - Returns: How long the run has lasted, in seconds.
+    private func noteRollEvidence(frame: Int) -> TimeInterval {
+        let reading = ClockPairing(frame: frame, hostTime: DispatchTime.now().rawValue)
+        guard var evidence = rollEvidence, frame >= evidence.latestFrame,
+              abs(projectedFrame(from: evidence.first, at: reading.hostTime) - Double(frame))
+                <= Self.rollEvidenceToleranceFrames else {
+            rollEvidence = RollEvidence(first: reading, best: reading, latestFrame: frame)
+            return 0
+        }
+        if Double(frame) > projectedFrame(from: evidence.best, at: reading.hostTime) {
+            evidence.best = reading
+        }
+        evidence.latestFrame = frame
+        rollEvidence = evidence
+        return Self.seconds(from: evidence.first.hostTime, to: reading.hostTime)
     }
 
     /// Clears a park and resumes picture if the transport is rolling.
-    private func unparkPicture() {
+    ///
+    /// Picture stood still while the transport did not, so a plain `play()`
+    /// would run as many frames behind as the park was long, for the rest of
+    /// the pass: too little for drift correction to act on, enough to see.
+    ///
+    /// Only a loaded reel the transport is inside is started. Anywhere else, the
+    /// caller goes on to load the right reel, or to treat the position as a gap.
+    ///
+    /// - Parameters:
+    ///   - pairing: Where the transport is, when that is known.
+    ///   - frame: The frame the newest timecode reports.
+    private func unparkPicture(at pairing: ClockPairing?, reportedFrame frame: Int) {
         guard isPictureParked else { return }
         isPictureParked = false
         advancesWhileParked = 0
+        rollEvidence = nil
+        let before = pairingBeforePark
+        pairingBeforePark = nil
 
         guard isPlaying else { return }
+        if var pairing {
+            if let before,
+               abs(projectedFrame(from: before, at: pairing.hostTime) - Double(pairing.frame)) <= Self.unmovedTransportFrames {
+                pairing = before
+            }
+            chasePairing = pairing
+        }
+        guard let reel = timeline.videoReel(at: frame), reel.id == currentReelId else {
+            // Not from here: the playhead is still where picture was parked.
+            lastAudioSyncFrame = -1
+            return
+        }
+        if startPictureProjected(of: reel) {
+            syncAudioClips()
+            return
+        }
         if let player = currentPlayer, player.rate == 0 {
             player.play()
             hasPrerolled = false
@@ -4884,6 +4978,8 @@ final class PlaybackEngine: ObservableObject {
         isPictureParked = false
         parkedAtFrame = 0
         advancesWhileParked = 0
+        rollEvidence = nil
+        pairingBeforePark = nil
         hasScheduledChaseLock = false
         cancelPrerollStart()
         chasePairing = nil

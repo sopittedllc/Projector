@@ -1,12 +1,22 @@
 # Session State
 
 > **Last Updated**: 2026-12-30
-> **Status**: SHIPPING — 2026.12.30.1 (six follow-up fixes), on the user's "ship it"
+> **Status**: SHIPPING — 2026.12.30.2 (locate during playback), on the user's "yes"; Dropbox upload owed (drive not mounted)
 > **Branch**: main
 
 ---
 
-## 2026-12-30 — Hidden whole-app test run after shipping (FIXES UNCOMMITTED)
+## 2026-12-30 — Locate during playback, false 25 fps readout (SHIPPED AS 2026.12.30.2)
+
+- User report, live: readout said 25 fps when it was not, then the playhead seeked oddly. Reproduced in the hidden app.
+- A Full Frame while timecode rolls parked picture, which resumed about 8 frames behind for the pass, or never if the locate
+  disagreed with the timecode. Now resumes in sync (`RollEvidence`, `unparkPicture(at:reportedFrame:)`).
+- The readout took the rate a locate is marked with. Now from running quarter-frames only (`runningMTCRate`).
+- What the DAW actually sent is unproven; mislabelled locates, rate changes and floods of other MIDI are now in the diagnostic log.
+- 706 unit tests run, 1 skipped, 0 failed; hidden suites pass; clare: PASS twice. Not covered: a real DAW over CoreMIDI.
+- Shipping now trashes old copies of the app (`scripts/trash-old-copies.sh`): a Dec 1 debug build had been opened by Spotlight.
+
+## 2026-12-30 — Hidden whole-app test run after shipping (FIXED IN 2026.12.30.1)
 
 - User wants this ALWAYS done: run the real app hidden and in the background before shipping or handing over a checklist.
 - Found and fixed, not in 2026.12.30: (1) locate into a gap, wait, play: picture and audio stayed frozen for the pass
