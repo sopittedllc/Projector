@@ -102,7 +102,9 @@ install_app() { # release folder, version
         "${LSREGISTER}" -f "${INSTALLED_APP}" >/dev/null 2>&1 || true
         rm -f "${PENDING}/install"
         row DONE install "$2 is in /Applications"
-        if "${SCRIPTS}/trash-old-copies.sh" >>"${LOG}" 2>&1; then
+        if [ -n "${PROJECTOR_INSTALLED_APP:-}" ]; then
+            row SKIPPED "old copies" "this is a test of the install step"
+        elif "${SCRIPTS}/trash-old-copies.sh" >>"${LOG}" 2>&1; then
             row DONE "old copies" "$(grep '^\[copies\]' "${LOG}" | tail -1 | cut -c10-)"
         else
             missed FAILED "old copies" "see ${LOG}"
@@ -152,6 +154,8 @@ if [ -n "${FINISH}" ]; then
         # The app updates itself when it quits, so this is often already done.
         if [ "${have}" = "${version}" ]; then
             rm -f "${PENDING}/install"; row DONE install "${version} had already installed itself"
+        elif [ -n "${have}" ] && [ "$(printf '%s\n' "${have}" "${version}" | sort -V | tail -1)" = "${have}" ]; then
+            rm -f "${PENDING}/install"; row DONE install "${have} is installed, which is newer than ${version}"
         else
             install_app "${from}" "${version}"
         fi
@@ -210,9 +214,11 @@ if [ -z "${RESUMED}" ]; then
         day="$(date +%Y.%m.%d)"; VERSION="${day}"; n=0
         while grep -qxF "${VERSION}" <<< "${TAKEN}"; do n=$((n + 1)); VERSION="${day}.${n}"; done
         # Asked for by name, the same app can go out again; by accident it cannot.
-        latest="$(gh release view -R "${REPO}" --json tagName --jq .tagName 2>>"${LOG}" || true)"
-        if [ -z "${DRY}" ] && [ -n "${latest}" ] && git -C "${ROOT}" diff --quiet "${latest}" "${SHA}" -- Projector ProjectorQuickLook Projector.xcodeproj 2>>"${LOG}"; then
-            die "${latest} is already this app: nothing in it has changed since. To finish that release: scripts/ship.sh --finish"
+        latest="$(gh release view -R "${REPO}" --json tagName --jq .tagName 2>>"${LOG}")" || die "could not read the latest release from GitHub"
+        # One that never reached the feed was offered to nobody, so this one replaces it.
+        if [ -z "${DRY}" ] && grep -qF "<sparkle:shortVersionString>${latest#v}<" <<< "$(git -C "${ROOT}" show origin/main:appcast.xml)" \
+            && git -C "${ROOT}" diff --quiet "${latest}" "${SHA}" -- Projector ProjectorQuickLook Projector.xcodeproj 2>>"${LOG}"; then
+            die "${latest} is already this app: nothing in it has changed since. To finish that release: scripts/ship.sh --finish. To release it again, name a version"
         fi
     fi
     # Never released, so what is there is an attempt from another commit. Nothing of

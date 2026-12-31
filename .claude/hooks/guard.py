@@ -56,16 +56,18 @@ def objection(text, depth=0):
             name, args = ("xcodebuild", args[found + 1:]) if found is not None else (name, args)
         if name in ("bash", "sh", "zsh", "eval") and depth < 3:
             flag = next((i for i, a in enumerate(args) if re.match(r"-[a-z]*c[a-z]*$", a)), None)
-            for inner in args if name == "eval" else [] if flag is None else args[flag + 1:][:1]:
+            for inner in [" ".join(args)] if name == "eval" else [] if flag is None else args[flag + 1:][:1]:
                 if reason := objection(inner, depth + 1):
                     return reason
         if name == "gh" and args[:1] and args[0] in ("-R", "--repo"):
             args = args[2:]
+        if name == "gh" and args[:1] and args[0].startswith("--repo="):
+            args = args[1:]
         if name == "gh" and args[:1] == ["release"] and args[1:2] and args[1] in {"create", "new", "upload", "edit", "delete", "delete-asset"}:
             return SHIP
         if name == "xcodebuild" and {"test", "test-without-building"} & set(args):
             return QA
-        if name == "open" and any(re.search(r"^Projector$|(^|/)Projector\.app/?$|\.projector/?$", a) for a in args):
+        if name == "open" and any(re.search(r"^Projector$|(^|/)Projector\.app/?$|\.projector/?$|^com\.projector\.(app|qa)$", a) for a in args):
             return OPEN
         if name in ("Projector", "ProjectorQA") and "--self-check" not in args:
             return OPEN
