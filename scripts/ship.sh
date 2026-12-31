@@ -49,6 +49,8 @@ while [ $# -gt 0 ]; do
 done
 [[ -z "${VERSION}" || "${VERSION}" =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "'${VERSION}' is not a version number"
 
+[ -z "${DRY}" ] || [ -z "${FINISH}" ] || die "--finish really installs, so it has no dry run"
+
 STARTED="$(date +%s)"
 PENDING="${STATE:?}/pending"
 SHIP="${CACHE:?}/ship"
@@ -63,6 +65,7 @@ finish() {
     if [ "${status}" -ne 0 ] && [ -z "${REPORTED:-}" ]; then
         echo; echo "STOPPED before the end. Log: ${LOG}"; tail -5 "${LOG}" 2>/dev/null | cut -c1-240
     fi
+    [ ! -d "${FEED_TREE:-/nonexistent}" ] || git -C "${ROOT}" worktree remove --force "${FEED_TREE}" || true
     drop_lock
 }
 hash_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
@@ -81,7 +84,8 @@ serves() { # url, file, seconds
 # ---- Steps that can also run later, with --finish
 
 install_app() { # release folder, version
-    local staged="/Applications/.Projector-incoming.app" old
+    local staged old
+    staged="$(dirname "${INSTALLED_APP}")/.Projector-incoming.app"
     if [ -n "$(pids_of_app "${INSTALLED_APP}")" ]; then
         printf '%s\n' "$1" "$2" > "${PENDING}/install"
         missed PENDING install "Projector is open, so it was left alone. When it is closed: scripts/ship.sh --finish"
@@ -90,7 +94,7 @@ install_app() { # release folder, version
     [ ! -e "${staged}" ] || /usr/bin/trash "${staged}"
     if ditto "$1/Projector.app" "${staged}" && codesign --verify --deep --strict "${staged}" 2>>"${LOG}"; then
         # The old copy goes only once a good one stands beside it.
-        old="/Applications/.Projector-outgoing.app"
+        old="$(dirname "${INSTALLED_APP}")/.Projector-outgoing.app"
         [ ! -e "${INSTALLED_APP}" ] || mv "${INSTALLED_APP}" "${old}"
         mv "${staged}" "${INSTALLED_APP}"
         [ ! -e "${old}" ] || /usr/bin/trash "${old}" || true
@@ -171,7 +175,7 @@ fi
 for tool in gh create-dmg fileicon python3 curl; do command -v "${tool}" >/dev/null || die "${tool} is not installed"; done
 [ -x "${DEVELOPER_DIR}/usr/bin/xcodebuild" ] || die "no Xcode at ${DEVELOPER_DIR}"
 gh auth status >>"${LOG}" 2>&1 || die "gh is not logged in"
-security find-identity -v -p codesigning | grep -qF "${IDENTITY}" || die "the signing certificate is not in the keychain"
+grep -qF "${IDENTITY}" <<< "$(security find-identity -v -p codesigning)" || die "the signing certificate is not in the keychain"
 xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >>"${LOG}" 2>&1 || die "notarization login does not work; run scripts/setup-notarization.sh"
 [ "$(df -g "${HOME}" | awk 'NR == 2 { print $4 }')" -ge "${MINIMUM_FREE_GB}" ] || die "less than ${MINIMUM_FREE_GB} GB free"
 
@@ -205,7 +209,15 @@ if [ -z "${RESUMED}" ]; then
     else
         day="$(date +%Y.%m.%d)"; VERSION="${day}"; n=0
         while grep -qxF "${VERSION}" <<< "${TAKEN}"; do n=$((n + 1)); VERSION="${day}.${n}"; done
+        # Asked for by name, the same app can go out again; by accident it cannot.
+        latest="$(gh release view -R "${REPO}" --json tagName --jq .tagName 2>>"${LOG}" || true)"
+        if [ -z "${DRY}" ] && [ -n "${latest}" ] && git -C "${ROOT}" diff --quiet "${latest}" "${SHA}" -- Projector ProjectorQuickLook Projector.xcodeproj 2>>"${LOG}"; then
+            die "${latest} is already this app: nothing in it has changed since. To finish that release: scripts/ship.sh --finish"
+        fi
     fi
+    # Never released, so what is there is an attempt from another commit. Nothing of
+    # it may be reused: that would publish code this commit's tests did not cover.
+    [ ! -e "${RELEASES}/${VERSION}" ] || /usr/bin/trash "${RELEASES}/${VERSION}"
 fi
 OUT="${RELEASES}/${VERSION}"; mkdir -p "${OUT}"
 echo "${SHA}" > "${OUT}/commit"
@@ -246,6 +258,7 @@ if ! did app; then
         -exportOptionsPlist "${SRC}/scripts/ExportOptions.plist" >>"${LOG}" 2>&1 || die "the export failed. Log: ${LOG}"
 
     APP="${SHIP}/export/Projector.app"
+    [ -f "${APP}/Contents/MacOS/Projector" ] || die "the export has no app in it"
     if LC_ALL=C grep -qaE 'com\.projector\.qa|qa_runModal|PROJECTOR_QA_RIG' "${APP}/Contents/MacOS/Projector"; then
         die "the release contains test hooks"
     fi
@@ -346,14 +359,16 @@ if ! did appcast; then
     PUSHED=""
     git -C "${FEED_TREE}" commit -q -m "release: add ${VERSION} to the appcast" appcast.xml \
         && git -C "${FEED_TREE}" push -q origin HEAD:main 2>>"${LOG}" && PUSHED=1
-    git -C "${ROOT}" worktree remove --force "${FEED_TREE}"
     [ -n "${PUSHED}" ] || die "the feed was not pushed, so nobody is offered ${VERSION} yet. Run this again"
     mark appcast
+    # From here --finish can do the rest, even if this is interrupted.
+    printf '%s\n' "${DMG}" "${VERSION}" > "${PENDING}/dropbox"
+    printf '%s\n' "${OUT}" "${VERSION}" > "${PENDING}/install"
 fi
 [ "$(git -C "${ROOT}" branch --show-current)" != main ] || git -C "${ROOT}" pull -q --ff-only origin main 2>>"${LOG}" || true
 DEADLINE=$(( $(date +%s) + FEED_WAIT )); LIVE=""
 while [ "$(date +%s)" -lt "${DEADLINE}" ]; do
-    if curl -fsS "${FEED}" 2>>"${LOG}" | grep -qF "<sparkle:shortVersionString>${VERSION}<"; then LIVE=1; break; fi
+    if grep -qF "<sparkle:shortVersionString>${VERSION}<" <<< "$(curl -fsS "${FEED}" 2>>"${LOG}")"; then LIVE=1; break; fi
     sleep 15
 done
 if [ -n "${LIVE}" ]; then row DONE "update feed" "installed copies are offered ${VERSION}"; else missed FAILED "update feed" "pushed, but not live after $((FEED_WAIT / 60)) minutes: ${FEED}"; fi

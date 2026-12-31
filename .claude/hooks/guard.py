@@ -15,7 +15,7 @@ QA = "Use scripts/qa.sh (fast [Test ...] or full). It runs hidden, silent and wi
 SHIP = "Releases go through scripts/ship.sh, or scripts/unship.sh to withdraw one. They test and check first."
 OPEN = "This would put Projector on the user's screen. Use scripts/qa.sh, or ask the user first."
 
-WRAPPERS = {"sudo", "env", "command", "exec", "nohup", "time", "nice", "caffeinate", "xcrun", "then", "do", "else", "!", "(", "{"}
+WRAPPERS = {"sudo", "env", "command", "exec", "nohup", "time", "nice", "caffeinate", "xcrun", "arch", "then", "do", "else", "!", "(", "{"}
 
 
 def simple_commands(text):
@@ -42,7 +42,7 @@ def program(words):
     """Drop assignments and wrappers in front of the program; return it with its arguments."""
     while words and (re.match(r"^\w+=", words[0]) or words[0].rsplit("/", 1)[-1] in WRAPPERS):
         words = words[1:]
-        while words and words[0].startswith("-"):
+        while words and re.match(r"-|\d+$", words[0]):
             words = words[1:]
     return (words[0].rsplit("/", 1)[-1], words[1:]) if words else ("", [])
 
@@ -55,14 +55,17 @@ def objection(text, depth=0):
             found = next((i for i, a in enumerate(args) if a.endswith("xcodebuild")), None)
             name, args = ("xcodebuild", args[found + 1:]) if found is not None else (name, args)
         if name in ("bash", "sh", "zsh", "eval") and depth < 3:
-            for inner in args if name == "eval" else args[args.index("-c") + 1:][:1] if "-c" in args else []:
+            flag = next((i for i, a in enumerate(args) if re.match(r"-[a-z]*c[a-z]*$", a)), None)
+            for inner in args if name == "eval" else [] if flag is None else args[flag + 1:][:1]:
                 if reason := objection(inner, depth + 1):
                     return reason
+        if name == "gh" and args[:1] and args[0] in ("-R", "--repo"):
+            args = args[2:]
         if name == "gh" and args[:1] == ["release"] and args[1:2] and args[1] in {"create", "new", "upload", "edit", "delete", "delete-asset"}:
             return SHIP
         if name == "xcodebuild" and {"test", "test-without-building"} & set(args):
             return QA
-        if name == "open" and any(re.search(r"(^|/)Projector(\.app)?/?$|\.projector/?$", a) for a in args):
+        if name == "open" and any(re.search(r"^Projector$|(^|/)Projector\.app/?$|\.projector/?$", a) for a in args):
             return OPEN
         if name in ("Projector", "ProjectorQA") and "--self-check" not in args:
             return OPEN

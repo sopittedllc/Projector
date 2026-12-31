@@ -222,14 +222,14 @@ optionally a **Marketing URL** (repo README).
 ### R7 — Version string (decision 4)
 
 Verify on the first TestFlight upload. If App Store Connect refuses
-`2026.09.15`, switch `build-release.sh` and `build-appstore.sh` to
+`2026.09.15`, switch `ship.sh` and `build-appstore.sh` to
 `date +%Y.%-m.%-d` together so both channels carry the same marketing version.
 
 ---
 
 ## Phase 3 — Submission pipeline
 
-**Goal**: a script that does for the App Store what `build-release.sh` does
+**Goal**: a script that does for the App Store what `ship.sh` does
 for the DMG, with the same "print what was skipped" discipline.
 
 ### 3.1 App Store Connect setup (one-time, manual)
@@ -262,7 +262,7 @@ xcodebuild -exportArchive -archivePath build/Projector-AppStore.xcarchive \
 
 `ExportOptions-AppStore.plist`: `method = app-store-connect`,
 `destination = upload`, `teamID = G398H44H6X`, `uploadSymbols = true`.
-Version and build come from the same `date` expressions `build-release.sh`
+Version and build come from the same `date` expressions `ship.sh`
 uses, so a release day produces one version on both channels.
 
 After upload the script prints the App Store Connect URL for the build and

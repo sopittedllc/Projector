@@ -7,7 +7,7 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPTS="${ROOT}/scripts"
 BUNDLE_ID="com.projector.app"
-INSTALLED_APP="/Applications/Projector.app"
+INSTALLED_APP="${PROJECTOR_INSTALLED_APP:-/Applications/Projector.app}"  # overridden only to test the install step
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister"
 
 # Kept: test receipts, symbols and DMGs of shipped builds, and unfinished steps.
@@ -33,10 +33,12 @@ take_lock() {
     local lock="${STATE:?}/lock" owner
     if ! mkdir "${lock}" 2>/dev/null; then
         owner="$(cat "${lock}/pid" 2>/dev/null || true)"
-        if [ -z "${owner}" ] || kill -0 "${owner}" 2>/dev/null; then
-            die "another QA or ship run is going (process ${owner:-unknown}). Lock: ${lock}"
+        # By command as well as number, because numbers are used again.
+        if grep -qE 'ship\.sh|qa\.sh' <<< "$(ps -p "${owner:-0}" -o command= 2>/dev/null)" \
+            || { [ -z "${owner}" ] && [ -z "$(find "${lock}" -maxdepth 0 -mmin +1)" ]; }; then
+            die "another QA or ship run is going (process ${owner:-starting}). Lock: ${lock}"
         fi
-        echo "Taking over a lock left by process ${owner}, which is gone."
+        echo "Taking over a lock left by a run that is gone (process ${owner:-unknown})."
     fi
     echo $$ > "${lock}/pid"
     export PROJECTOR_LOCK_HELD=1

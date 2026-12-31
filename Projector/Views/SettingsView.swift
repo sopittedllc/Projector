@@ -356,8 +356,8 @@ struct SettingsView: View {
     ///
     /// Deliberately a single row with a single action rather than another device
     /// picker: the aggregate *is* a device and already appears in `deviceRow`'s menu,
-    /// so a second way to select it would be the third route to the same thing (rule
-    /// in `.claude/rules/ui-composition-first.md`). What this row offers is the one
+    /// so a second way to select it would be the third route to the same thing (see
+    /// `.claude/rules/views-layer.md`). What this row offers is the one
     /// thing that menu cannot - building the device in the first place, and taking it
     /// away again.
     @ViewBuilder

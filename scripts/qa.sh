@@ -198,7 +198,7 @@ if [ -n "${USER_COPY}" ] && [ "${USER_COPY}" != "$(pids_of_app "${INSTALLED_APP}
 fi
 
 STUBBED="CoreMIDI, audible output, window visibility, alert answers, the last step of quitting"
-UNCOVERED="a real DAW over MIDI, MIDI hot-plug, unplugging an audio device, full screen"
+UNCOVERED="the release build opening CoreMIDI (tests run a test build without it), a real DAW over MIDI, MIDI hot-plug, unplugging an audio device, full screen"
 if [ "${MODE}" = full ]; then
     echo "      Stubbed: ${STUBBED}"
     echo "      Not covered: ${UNCOVERED}"

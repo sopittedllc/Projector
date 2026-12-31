@@ -123,8 +123,8 @@ retained:
    `.onHover`. Plain buttons over opaque backgrounds are unaffected.
 4. **Capturing app logs**: launch the binary directly (above). `log stream`
    redacts NSLog as `<private>`.
-5. **UI changes require user runtime verification before commit** (project rule
-   in `.claude/rules/ui-verification-required.md`).
+5. **UI changes require user runtime verification before commit** (the project rule
+   when this was written).
 
 ---
 

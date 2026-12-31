@@ -133,10 +133,10 @@ final class QA1Chase: QABase {
     }
     func report(_ name: String, _ s: [S], settle: Double) -> (maxErr: Double, back: Int, picErr: Double) {
         let l = s.filter { $0.t > settle }
-        let head = l.map { abs(Double($0.head) - $0.want) }.max() ?? -1
+        let head = l.map { abs(Double($0.head) - $0.want) }.max() ?? .infinity
         let p = l.filter { !$0.gap && $0.rate != 0 }.map { $0.pic - $0.want }
         let steps = zip(s, s.dropFirst()).filter { $1.head < $0.head }.map { ($0.t, $0.head - $1.head) }; let back = steps.filter { $0.1 > 3 }.count; if !steps.isEmpty { qaLog("   steps back (s, frames): \(steps.map { String(format: "%.2f", $0.0) + "s/" + String($0.1) })") }
-        let pic = p.map(abs).max() ?? -1
+        let pic = p.map(abs).max() ?? .infinity  // Picture that never ran is a failure, not a perfect score.
         qaLog("\(name): playhead max error \(String(format: "%.1f", head)) f; picture error \(p.isEmpty ? "n/a" : String(format: "%.2f…%.2f", p.min()!, p.max()!)) f; playhead went backwards \(back)x; samples \(l.count)")
         return (head, back, pic)
     }
@@ -439,20 +439,29 @@ final class QA4AfterFields: QABase {
 
 @MainActor
 final class QA5Output: QABase {
-    func testSwitchOutputWhilePlaying() async throws {
+    func testA_deviceThatIsGone() async throws {
+        let say = try await playSilence()
+        e.setAudioOutputDevice("no-such-device"); e.qaSilence(); try await nap(2.5); say("device that is gone"); XCTAssertTrue(e.isPlaying)
+        e.pause()
+    }
+    func testB_switchOutputWhilePlaying() async throws {
+        let names = v.audioManager.availableDevices.map { $0.name }; qaLog("devices \(names.count)")
+        guard let bh = v.audioManager.availableDevices.first(where: { $0.name.contains("BlackHole") }) else { throw XCTSkip("BlackHole is not installed") }
+        let say = try await playSilence()
+        e.setAudioOutputDevice(bh.uid); e.qaSilence(); try await nap(2.5); say("switched to virtual output")
+        e.setAudioOutputDevice(nil); e.qaSilence(); try await nap(2.5); say("back to default")
+        e.pause()
+    }
+    /// Plays a silent clip against picture. The result logs the state and checks the clip is still playing.
+    func playSilence() async throws -> (String) -> Void {
         _ = try await project(.fps24, reelAt: 48)
         let url = URL(fileURLWithPath: qaDir + "/media/silence.wav"); let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
         do { let f = try AVAudioFile(forWriting: url, settings: fmt.settings); let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 48000 * 40)!; b.frameLength = b.frameCapacity; try f.write(from: b) }
         var t = v.timelineManager.timeline; let c = AudioClip(sourceURL: url, timelineStartFrame: 48, durationFrames: 900); t.audioLanes[0].clips = [c]
         v.timelineManager.timeline = t; e.seekToFrame(60); try await nap(1); e.play(); try await nap(1.5)
-        func say(_ n: String) { let a = e.audioClipSourceSeconds(c.id) ?? -1; let p = (e.currentPlayer?.currentTime().seconds ?? -1); qaLog("\(n): playing=\(e.isPlaying) audio=\(e.audioClipIsPlaying(c.id)) audio-picture offset \(String(format: "%.0f", (a - p) * 1000)) ms") }
-        say("default output"); XCTAssertTrue(e.audioClipIsPlaying(c.id))
-        let names = v.audioManager.availableDevices.map { $0.name }; qaLog("devices \(names.count)")
-        guard let bh = v.audioManager.availableDevices.first(where: { $0.name.contains("BlackHole") }) else { throw XCTSkip("BlackHole is not installed") }
-        e.setAudioOutputDevice(bh.uid); e.qaSilence(); try await nap(2.5); say("switched to virtual output"); XCTAssertTrue(e.audioClipIsPlaying(c.id))
-        e.setAudioOutputDevice(nil); e.qaSilence(); try await nap(2.5); say("back to default"); XCTAssertTrue(e.audioClipIsPlaying(c.id))
-        e.setAudioOutputDevice("no-such-device"); e.qaSilence(); try await nap(2.5); say("device that is gone"); XCTAssertTrue(e.isPlaying); XCTAssertTrue(e.audioClipIsPlaying(c.id))
-        e.pause()
+        let say: (String) -> Void = { [self] n in let a = e.audioClipSourceSeconds(c.id) ?? -1; let p = (e.currentPlayer?.currentTime().seconds ?? -1); qaLog("\(n): playing=\(e.isPlaying) audio=\(e.audioClipIsPlaying(c.id)) audio-picture offset \(String(format: "%.0f", (a - p) * 1000)) ms"); XCTAssertTrue(e.audioClipIsPlaying(c.id), n) }
+        say("default output")
+        return say
     }
 }
 

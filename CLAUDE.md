@@ -24,7 +24,7 @@ macOS 12 and later. The user's workflow is the measure of everything: **import â
 | `/ship`, `scripts/ship.sh` | When the user says **ship**. All of it, without asking between steps. |
 
 A hook refuses the raw commands (`xcodebuild test`, `gh release create`, `open Projector`), because each has gone
-wrong before. The usage notes are at the top of each script.
+wrong before. It catches slips; it is not a lock, so do not look for a way round it. The usage notes are at the top of each script.
 
 **"Ship" is the whole sequence**: commit, push, test, build, notarize, GitHub, update feed, Dropbox, install in
 `/Applications`, clear out old copies. Read the table it prints and report anything it skipped. Committing alone is
