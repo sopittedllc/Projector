@@ -184,7 +184,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         QA.delegate = self
         #endif
         guard Self.isHostingUnitTests else { return }
+        #if PROJECTOR_QA
+        // When the app in front is closed, macOS activates another that has windows, and
+        // invisible ones count. `.accessory` can be chosen; this cannot.
+        NSApp.setActivationPolicy(.prohibited)
+        #else
         NSApp.setActivationPolicy(.accessory)
+        #endif
         testWindowObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didUpdateNotification, object: nil, queue: .main
         ) { _ in

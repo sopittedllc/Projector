@@ -176,7 +176,7 @@ for tool in gh create-dmg fileicon python3 curl; do command -v "${tool}" >/dev/n
 [ -x "${DEVELOPER_DIR}/usr/bin/xcodebuild" ] || die "no Xcode at ${DEVELOPER_DIR}"
 gh auth status >>"${LOG}" 2>&1 || die "gh is not logged in"
 grep -qF "${IDENTITY}" <<< "$(security find-identity -v -p codesigning)" || die "the signing certificate is not in the keychain"
-xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >>"${LOG}" 2>&1 || die "notarization login does not work; run scripts/setup-notarization.sh"
+xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >/dev/null 2>>"${LOG}" || die "notarization login does not work; run scripts/setup-notarization.sh"
 [ "$(df -g "${HOME}" | awk 'NR == 2 { print $4 }')" -ge "${MINIMUM_FREE_GB}" ] || die "less than ${MINIMUM_FREE_GB} GB free"
 
 PACKAGES="${CACHE}/packages"
