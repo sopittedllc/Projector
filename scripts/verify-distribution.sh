@@ -5,7 +5,8 @@
 # Usage: ./scripts/verify-distribution.sh /path/to/your.dmg
 #
 
-set -e
+# Not `set -e`: a check that fails must say so, not end the script.
+set -u
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -18,7 +19,7 @@ warn() { echo -e "${YELLOW}WARN${NC}: $1"; }
 
 FAILURES=0
 
-if [ -z "$1" ]; then
+if [ -z "${1:-}" ]; then
     echo "Usage: $0 /path/to/your.dmg"
     exit 1
 fi
@@ -62,7 +63,7 @@ echo "----------------------------------------"
 echo "2. DMG Notarization"
 echo "----------------------------------------"
 
-STAPLER_OUT=$(xcrun stapler validate "$DMG" 2>&1)
+STAPLER_OUT=$(DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" xcrun stapler validate "$DMG" 2>&1)
 if echo "$STAPLER_OUT" | grep -q "worked"; then
     pass "DMG has notarization ticket stapled"
 else
@@ -119,7 +120,7 @@ else
     fi
 
     # Check app notarization
-    APP_STAPLER=$(xcrun stapler validate "$APP_PATH" 2>&1)
+    APP_STAPLER=$(DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" xcrun stapler validate "$APP_PATH" 2>&1)
     if echo "$APP_STAPLER" | grep -q "worked"; then
         pass "App has notarization ticket stapled"
     else

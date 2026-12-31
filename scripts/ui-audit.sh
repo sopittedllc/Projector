@@ -39,7 +39,7 @@ echo ""
 while IFS= read -r match; do
     ((violation_count++))
     echo -e "${RED}VIOLATION:${NC} $match"
-done < <(grep -rn "\.padding([0-9]\+)" "$VIEWS_DIR" 2>/dev/null | \
+done < <(grep -rn -E "\.padding\((\.[a-zA-Z]+, *)?[1-9][0-9]*\)" "$VIEWS_DIR" 2>/dev/null | \
     grep -v "Spacing\." | \
     grep -v "LayoutConstants" | \
     grep -v "//.*\.padding" || true)
@@ -48,14 +48,7 @@ echo ""
 while IFS= read -r match; do
     ((violation_count++))
     echo -e "${RED}VIOLATION:${NC} $match"
-done < <(grep -rn "VStack(spacing: [1-9][0-9]*)" "$VIEWS_DIR" 2>/dev/null | \
-    grep -v "Spacing\." || true)
-
-echo ""
-while IFS= read -r match; do
-    ((violation_count++))
-    echo -e "${RED}VIOLATION:${NC} $match"
-done < <(grep -rn "HStack(spacing: [1-9][0-9]*)" "$VIEWS_DIR" 2>/dev/null | \
+done < <(grep -rn -E "[VH]Stack\(.*spacing: [1-9][0-9]*\)" "$VIEWS_DIR" 2>/dev/null | \
     grep -v "Spacing\." || true)
 
 echo ""

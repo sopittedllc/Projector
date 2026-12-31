@@ -55,3 +55,7 @@ screenshots/
 # Scratch
 .tmp_*
 .swift-cache/
+
+# Other agents' checkouts
+.claude/worktrees/
+__pycache__/

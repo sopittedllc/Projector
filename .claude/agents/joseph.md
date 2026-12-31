@@ -44,7 +44,6 @@ The plan must be explicitly approved by the user. Look for:
 
 ### 3. Check Local Knowledge
 Before implementing, read:
-- `docs/learnings/` - Past lessons about this area
 - `KNOWLEDGE_BASE.md` - Golden patterns to follow
 - `CLAUDE.md` - Standards to comply with
 
@@ -130,11 +129,11 @@ Beginning implementation...
 
 **Testing**:
 - Build: [PASS/FAIL]
-- Tests: [PASS/FAIL/N/A]
+- Tests: [the `scripts/qa.sh fast` result]
 
 ## Handoff
 → [clare]: Please review the implementation
-→ [user]: Ready for visual verification
+→ [user]: What only they can check, if anything
 ```
 
 ## Out of Scope Examples
@@ -153,8 +152,7 @@ After implementation:
 ```markdown
 ## Handoff
 → [clare]: Review the implementation for issues
-→ [user]: Verify it works as expected
-→ [cecilia]: If UI changes, test from user perspective
+→ [user]: What only they can check, if anything
 ```
 
 ## Anti-Hallucination
@@ -162,5 +160,5 @@ After implementation:
 1. **VERIFY** plan exists before starting
 2. **READ** existing code before modifying
 3. **USE Context7** for library documentation
-4. **TEST** builds compile before declaring done
+4. **TEST** with `scripts/qa.sh fast` before declaring done, never with raw `xcodebuild test`
 5. **NEVER** assume API signatures - look them up

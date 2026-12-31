@@ -1,27 +1,12 @@
-# Managers Layer Rules
+---
+paths:
+  - "Projector/Managers/**/*.swift"
+---
 
-> **Path Pattern**: `Projector/Managers/**/*.swift`
+# Managers
 
-## Auto-Trigger
-
-When editing files in `Managers/`:
-- **MUST use joseph** for implementation
-- **MUST run clare** before committing changes
-- **SHOULD run thomas** if touching MIDI/MTC/MMC code
-
-## Layer Constraints
-
-Files in this layer:
-- ❌ CANNOT import SwiftUI
-- ❌ CANNOT use @MainActor for MIDI processing
-- ✅ MUST use Swift Actors for state
-- ✅ MUST have DocC documentation
-
-## Pre-Commit Checklist
-
-Before committing changes to Managers/:
-- [ ] No SwiftUI imports
-- [ ] State in actors (not classes)
-- [ ] Real-time callbacks don't block
-- [ ] Error handling for all throws
-- [ ] DocC on public APIs
+- No SwiftUI imports.
+- MIDI and transport state lives in Swift actors. Never process MIDI on `@MainActor`.
+- Real-time callbacks never block, allocate or lock.
+- Every `throws` call is handled. Public API has DocC comments.
+- Changes to timecode, chase or transport need `scripts/qa.sh fast QA1Chase QA7Race QA8Flood QA9Stray25 QA10MidRoll`.

@@ -29,7 +29,7 @@ import Sparkle
 ///
 /// Two independent gates, neither of which this class implements:
 ///
-/// 1. **EdDSA signature.** Every DMG is signed by `scripts/build-release.sh`
+/// 1. **EdDSA signature.** Every DMG is signed by `scripts/ship.sh`
 ///    with a private key held in the release machine's keychain. Sparkle
 ///    verifies it against `SUPublicEDKey` in `Info.plist` and refuses a
 ///    mismatch - so a tampered appcast pointing at a hostile download does not

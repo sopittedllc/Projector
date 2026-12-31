@@ -1,33 +1,25 @@
-# Views Layer Rules
+---
+paths:
+  - "Projector/Views/**/*.swift"
+---
 
-> **Path Pattern**: `Projector/Views/**/*.swift`
+# Views
 
-## Auto-Trigger
+**Layer**: no CoreMIDI or CoreAudio. AVFoundation only for `AVPlayerLayer`.
 
-When editing files in `Views/`:
-- **MUST use joseph** for implementation
-- **MUST run clare** before committing changes
-- **MUST run cecilia** if changes affect user-facing UI
+**Before adding anything, read the parent view.** What already does this job there? Say whether the
+change adds to it or replaces it. A suggestion banner once shipped beside a button that already did the same thing.
 
-## Layer Constraints
+**Performance**
+- View bodies are pure: no side effects, no sorting, no heavy work.
+- No single-tap gestures inside scrolling content: they delay trackpad scrolling. No nested ScrollViews.
+- `.drawingGroup()` for complex graphics such as waveforms.
+- Never `.id()` on a view that loads asynchronously. It is destroyed on every change and never finishes
+  loading; change `.frame()` instead.
 
-Files in this layer:
-- ❌ CANNOT import CoreMIDI
-- ❌ CANNOT import CoreAudio directly
-- ✅ CAN use AVFoundation only for AVPlayerLayer
-- ✅ MUST follow macOS HIG
+**Layout**: `Spacing.*` and the constants in `LayoutConstants.swift`, never literal numbers (`scripts/ui-audit.sh`
+finds them). Controls need edge padding, headers line up between panels, empty states are centred with
+`.frame(maxWidth: .infinity)`. Icon-only controls need `.help()` and an accessibility label.
 
-## Performance Rules
-
-- [ ] No computation in view body
-- [ ] No tap gestures in ScrollView content
-- [ ] Use .drawingGroup() for complex graphics
-- [ ] Pre-sort data in ViewModel
-
-## Pre-Commit Checklist
-
-Before committing changes to Views/:
-- [ ] No CoreMIDI imports
-- [ ] View body is pure (no side effects)
-- [ ] Accessibility labels present
-- [ ] Keyboard navigation works
+**After a change**: `scripts/qa.sh fast` with the hidden suites that cover it, then look at the screenshots.
+Tell the user only what needs their eyes or hands.

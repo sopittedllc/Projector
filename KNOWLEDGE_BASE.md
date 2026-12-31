@@ -860,78 +860,21 @@ self.availableOutputChannels = deviceChannelCount
 
 ---
 
-### GP-018: DMG Distribution Build with Finder Alias
-**Added**: 2026-01-13
-**Source**: `scripts/build-release.sh`
+### GP-018: DMG Built Without Finder
+**Added**: 2026-01-13, rewritten 2026-12-30
+**Source**: `scripts/ship.sh`, step 6
 **Category**: Distribution / Build
 
-#### Problem
-Creating professional macOS DMG installers requires:
-1. Proper code signing and notarization
-2. Styled Finder window with background and positioned icons
-3. Applications folder shortcut that displays correct icon
+- **An alias, not a symlink.** `create-dmg --app-drop-link` makes a symlink, which shows a broken icon. A Finder
+  alias works; `ship.sh` writes one with `NSURL.writeBookmarkData`, which needs no Finder and no permission.
+- **Give the alias its own icon** with `fileicon`. Since Sonoma an alias icon appears briefly, then vanishes.
+- **Never let `create-dmg` script Finder.** It opens a window over whatever the user is doing, and once failed a
+  release with -10006. `--skip-jenkins` skips that, and the saved layout in `scripts/dmg/DS_Store` takes its place:
+  660x400 window, 128 pt icons, app at 180,200 and Applications at 480,200. The layout finds its background by
+  volume name and path, so keep the volume `Projector` and the file `.background/dmg-background.png`.
+- **Pass `create-dmg` a folder holding the app**, not the app: it copies the contents of what it is given.
 
-Standard approaches fail:
-- `create-dmg --app-drop-link` creates a **symlink** that shows as broken/placeholder icon
-- Finder aliases work but their icons **vanish** on macOS Sonoma/Sequoia due to Apple bug
-
-#### Solution
-Use three-part approach: Finder alias + custom icon + staging directory
-
-```bash
-# 1. Create staging directory (create-dmg copies CONTENTS of source)
-STAGING_DIR="${BUILD_DIR}/dmg_staging"
-mkdir -p "${STAGING_DIR}"
-cp -a "${EXPORT_PATH}/${APP_NAME}" "${STAGING_DIR}/"
-
-# 2. Create Finder alias (NOT symlink - symlinks show broken icons)
-osascript -e "tell application \"Finder\" to make new alias file at POSIX file \"${STAGING_DIR}\" to POSIX file \"/Applications\" with properties {name:\"Applications\"}"
-
-# 3. Set custom icon to prevent macOS alias icon vanishing bug
-fileicon set "${STAGING_DIR}/Applications" "${SCRIPTS_DIR}/ApplicationsFolderIcon.icns"
-
-# 4. Create DMG from staging directory
-create-dmg \
-    --volname "AppName" \
-    --background "dmg-background.png" \
-    --window-size 660 400 \
-    --icon-size 128 \
-    --icon "AppName.app" 180 200 \
-    --icon "Applications" 480 200 \
-    --codesign "Developer ID Application: ..." \
-    --notarize "notary-profile" \
-    "output.dmg" \
-    "${STAGING_DIR}"
-```
-
-#### Why It Works
-1. **Finder alias vs symlink**: Symlinks (`ln -s`) inherit target icon but often display as broken rectangle in DMGs. Finder aliases properly inherit and display the target folder's icon.
-
-2. **Custom icon via fileicon**: macOS Sonoma/Sequoia has a bug where alias icons appear briefly then vanish. Setting an explicit custom icon with `fileicon` persists correctly.
-
-3. **Staging directory**: `create-dmg` copies the **contents** of the source folder. Passing `App.app` directly results in only `Contents/` being copied. A staging directory ensures the `.app` bundle structure is preserved.
-
-#### Critical Implementation Details
-
-**Prerequisites:**
-```bash
-brew install create-dmg fileicon
-```
-
-**Required files:**
-- `scripts/dmg-background.png` - 660x400 background with arrow
-- `scripts/ApplicationsFolderIcon.icns` - Custom Applications folder icon
-- `scripts/ExportOptions.plist` - Developer ID export settings
-
-**DO NOT use `--sandbox-safe`** unless absolutely necessary - it skips Finder AppleScript, resulting in wrong window size and no background.
-
-#### When to Use
-Any macOS app distribution requiring professional DMG installer appearance.
-
-#### Related Files
-- `scripts/build-release.sh`
-- `scripts/verify-distribution.sh`
-- `~/.claude/macos-swift-reference.md` (full template)
+To change the layout, build once without `--skip-jenkins`, with the user's agreement, and save the new `.DS_Store`.
 
 ---
 
@@ -2732,7 +2675,7 @@ actor MTCSyncActor {
 
 **Solution**: Removed `.onTapGesture` from elements inside ScrollView, used selection via click handling at the ScrollView level.
 
-**Prevention**: Added to CLAUDE.md performance rules.
+**Prevention**: In `.claude/rules/views-layer.md`.
 
 ---
 
@@ -2875,6 +2818,24 @@ VStack { ... }
 ```
 
 **When Offset IS Needed**: Only for animation/drag preview positioning, never for static layout.
+
+---
+
+### LL-2026-12: What testing and shipping taught
+**Date**: 2026-12-30
+
+- **Never stub the step whose result is claimed.** The hidden rig once counted quit requests instead of letting macOS
+  decide, and passed "Save then quits" while the real app refused, because AppKit will not quit behind a sheet.
+- **A test that only logs cannot fail.** The timecode suites printed measurements and passed whatever they said. Each
+  now has a limit.
+- **Find processes by path, not name.** A test copy, an old build and the installed app are all called Projector.
+- **Never overwrite a published release.** A same-day rebuild once replaced the DMG behind an existing version, so that
+  release's label and contents still disagree.
+- **Keep the crash symbols of every release.** They used to be deleted by the next build. Now they are kept in
+  `~/Library/Application Support/Projector Release/releases/<version>/dSYMs`.
+- **Do not run a second build with the app's own bundle ID beside a running copy.** `ScopedBookmarkAgent` rejects the
+  running one (-67034) and every drop fails with "The file couldn't be opened". QA builds use `com.projector.qa`.
+- **Two builds is a trap.** More than one "still broken" report came from opening an old copy. Check the version first.
 
 ---
 

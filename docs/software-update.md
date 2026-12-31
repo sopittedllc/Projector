@@ -42,20 +42,18 @@ would not match the one they were built to trust.
 
 ## What happens on each release
 
-`scripts/build-release.sh` already built, signed, notarized and published the
-DMG. It then:
+`scripts/ship.sh` builds, tests, signs and notarizes the DMG and publishes it on GitHub. Then it:
 
-1. Signs the **exact uploaded DMG** with `sign_update`, after notarization and
-   stapling — those steps change the file's bytes, and the signature has to
-   cover the bytes that get downloaded.
-2. Adds an `<item>` to `appcast.xml` via `scripts/appcast.py`, keyed on the
-   short version so a same-day rebuild replaces its entry rather than adding a
-   duplicate.
-3. Commits `appcast.xml` **by path** and pushes it.
+1. Signs the **exact DMG** with `sign_update`, after notarization and stapling: those change the file's bytes, and
+   the signature has to cover the bytes that get downloaded. It checks the signature against a copy downloaded back
+   from GitHub.
+2. Adds an `<item>` with the release notes to `appcast.xml`, on a clean copy of `main`, and pushes it.
+3. Waits until the live feed shows the version.
 
-That last step is what publishes the update. The build prints
-`Appcast: NOT published` when any of it was skipped, because a release that
-never reaches the feed is invisible to every copy already installed.
+The push is what offers the update to every installed copy, so it comes after the download link has been checked.
+
+**To withdraw a release**: `scripts/unship.sh VERSION`. Sparkle never goes back a version, so copies that already
+updated need a newer, fixed build.
 
 The feed is read from the repository's main branch:
 

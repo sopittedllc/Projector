@@ -571,6 +571,42 @@ timeline's duration is unchanged. Disabled for a region already at the start.
 
 ---
 
+### Hidden QA and Self-Check
+
+**Status**: Active
+**Added**: 2026-12-30
+
+#### Description
+Not visible to users. `scripts/qa.sh` builds a second copy of the app (`com.projector.qa`, process `ProjectorQA`) and
+drives all of it with no window, sound or MIDI client. `Projector --self-check` makes the finished app check itself
+and exit; `scripts/ship.sh` runs it on the notarized build.
+
+#### Files
+
+| Type | Path | Purpose |
+|------|------|---------|
+| App | `Utilities/SelfCheck.swift` | `ProjectorMain`, the process entry point, and the self-check |
+| App | `Utilities/QAHooks.swift` | `QA`: hides windows, answers alerts, counts quits. Only with `PROJECTOR_QA` |
+| Tests | `ProjectorTests/HiddenAppTests.swift` | Suites `QA1Chase` to `QA10MidRoll` |
+| Script | `scripts/qa.sh`, `scripts/lib/` | Runs it all and writes the receipt |
+| Script | `scripts/ship.sh`, `scripts/trash-old-copies.sh` | Release; leaves one copy of the app on this Mac |
+| Scheme | `Projector Visible Tests` | Full-screen and UI tests, which do take over the screen |
+| Hook | `.claude/hooks/guard.py` | Refuses raw test, release and open commands |
+
+#### Integration Points (all inside `#if PROJECTOR_QA`)
+
+| File | What |
+|------|------|
+| `ProjectorApp.swift` | `QA.install()` in `init`, `QA.delegate` at launch |
+| `ContentView.swift` | `QA.view` on appear |
+| `MIDISyncActor.swift` | `start()` opens no CoreMIDI client |
+| `PlaybackEngine.swift` | `qaPlayer`, `qaSilence` |
+| `AudioLaneView.swift` | Starts a rename on `QA.renameLane` |
+| `ProVideoFormatsInstallSheet.swift` | Starts at the Relaunch step |
+| `project.pbxproj` | `PROJECTOR_BUNDLE_ID`, `PROJECTOR_EXECUTABLE`, `PROJECTOR_QA_CONDITION` |
+
+---
+
 ### Software Update (Sparkle)
 
 **Status**: Active (unverified - see Verification below)
@@ -598,7 +634,8 @@ and Sparkle removed - see `docs/software-update.md`. On first unsandboxed launch
 | Config | `Projector/Projector.entitlements` | `-spks` / `-spki` mach-lookup exceptions |
 | Feed | `appcast.xml` | The published version list, served from main |
 | Script | `scripts/appcast.py` | Adds a release to the appcast |
-| Script | `scripts/build-release.sh` | Stamps `MARKETING_VERSION`, signs the DMG, publishes the appcast |
+| Script | `scripts/ship.sh` | Stamps `MARKETING_VERSION`, signs the DMG, publishes the appcast |
+| Script | `scripts/unship.sh` | Takes a bad release out of the appcast |
 | Docs | `docs/software-update.md` | Key generation, release flow, App Store consequence |
 
 #### State Properties
@@ -714,14 +751,14 @@ takes the inert path and logs
 
 **Still unexercised: an actual update.** That needs the EdDSA key pair generated
 (`SUPublicEDKey` is empty), and a release published through
-`scripts/build-release.sh` so there is an appcast entry to find. Installing also
+`scripts/ship.sh` so there is an appcast entry to find. Installing also
 needs a Developer ID-signed build. Since 2026-09-18 the Debug build is signed
 with the same Developer ID as the release (so security-scoped bookmarks resolve
 across builds); the `#if DEBUG` gate in `buildCanUpdateItself`, not code
 identity, is what keeps a Debug copy from replacing itself.
 
 #### Dependencies
-- Depends on: Sparkle 2.9.5 (SPM), the GitHub release pipeline in `build-release.sh`
+- Depends on: Sparkle 2.9.5 (SPM), the GitHub release pipeline in `ship.sh`
 - Depended by: none
 
 ---
