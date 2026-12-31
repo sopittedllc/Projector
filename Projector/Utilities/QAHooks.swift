@@ -31,9 +31,18 @@ enum QA {
             class_replaceMethod(c, b, method_getImplementation(x), method_getTypeEncoding(x))
         } else { method_exchangeImplementations(x, y) }
     }
+    /// Unit tests open real windows and sheets of their own. They keep working as usual,
+    /// but nobody sees them.
+    private static func hideUnitTestWindows() {
+        swap(NSWindow.self, #selector(setter: NSWindow.alphaValue), #selector(NSWindow.qa_setAlpha(_:)))
+        swap(NSWindow.self, #selector(NSWindow.order(_:relativeTo:)), #selector(NSWindow.qaUnit_order(_:relativeTo:)))
+        swap(NSWindow.self, #selector(NSWindow.orderFrontRegardless), #selector(NSWindow.qaUnit_orderFrontRegardless))
+        swap(NSWindow.self, #selector(NSWindow.makeKeyAndOrderFront(_:)), #selector(NSWindow.qaUnit_makeKeyAndOrderFront(_:)))
+        swap(NSWindow.self, #selector(NSWindow.orderFront(_:)), #selector(NSWindow.qaUnit_orderFront(_:)))
+    }
     static func install() {
-        guard on else { return }
         precondition(Bundle.main.bundleIdentifier == "com.projector.qa")
+        guard on else { return hideUnitTestWindows() }
         UserDefaults.standard.set(true, forKey: "hasCompletedWelcome")
         UserDefaults.standard.set(false, forKey: "SUEnableAutomaticChecks")
         UserDefaults.standard.set("", forKey: "selectedAudioOutput")
@@ -60,6 +69,10 @@ extension NSWindow {
     @objc func qa_ofr() { qa_hide(); orderBack(nil) }
     @objc func qa_mkof(_ s: Any?) { qa_hide(); orderBack(nil) }
     @objc func qa_of(_ s: Any?) { qa_hide(); orderBack(nil) }
+    @objc func qaUnit_order(_ m: NSWindow.OrderingMode, relativeTo n: Int) { alphaValue = 0; qaUnit_order(m, relativeTo: n) }
+    @objc func qaUnit_orderFrontRegardless() { alphaValue = 0; qaUnit_orderFrontRegardless() }
+    @objc func qaUnit_makeKeyAndOrderFront(_ s: Any?) { alphaValue = 0; qaUnit_makeKeyAndOrderFront(s) }
+    @objc func qaUnit_orderFront(_ s: Any?) { alphaValue = 0; qaUnit_orderFront(s) }
     @objc func qa_isKey() -> Bool { QA.key === self }
     @objc func qa_noResponder(for s: Selector) { QA.beeps += 1 }
 }

@@ -169,7 +169,8 @@ run_units() {
 if [ "${MODE}" = full ]; then
     run_units
     for group in "${HIDDEN_GROUPS[@]}"; do run_hidden "${group}"; done
-    build "Release build" build -configuration Release CODE_SIGNING_ALLOWED=NO
+    # Its own bundle ID, so that this never looks like a second copy of the app.
+    build "Release build" build -configuration Release CODE_SIGNING_ALLOWED=NO "PROJECTOR_BUNDLE_ID=${QA_ID}"
 elif [ $# -eq 0 ]; then
     run_units
 else
